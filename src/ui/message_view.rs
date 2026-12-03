@@ -44,6 +44,12 @@ pub enum MessageAction {
         conversation_id: String,
         ts: String,
     },
+    /// Go to the channel a shared message was posted in, and its thread.
+    OpenChannel {
+        conversation_id: String,
+        name: String,
+        thread_ts: Option<String>,
+    },
 }
 
 /// An own message being edited in place.
@@ -850,6 +856,7 @@ fn shared_card(
 ) -> (bool, Option<MessageAction>) {
     let mut selecting = false;
     let mut header_selecting = false;
+    let mut place_rect = None;
     ui.add_space(4.0);
     let card = egui::Frame::new()
         .stroke(egui::Stroke::new(1.0, theme::BORDER))
@@ -898,12 +905,18 @@ fn shared_card(
                         }
                     });
                     if let Some(place) = &share.context {
-                        header_selecting |= header_label(
-                            ui,
-                            RichText::new(place).small().color(theme::TEXT_MUTED),
-                            offscreen,
-                        )
-                        .dragged_by(egui::PointerButton::Primary);
+                        let linked = share.channel_id.is_some() && share.channel_name.is_some();
+                        let color = if linked {
+                            theme::LINK
+                        } else {
+                            theme::TEXT_MUTED
+                        };
+                        let label =
+                            header_label(ui, RichText::new(place).small().color(color), offscreen);
+                        header_selecting |= label.dragged_by(egui::PointerButton::Primary);
+                        if linked {
+                            place_rect = Some(label.rect);
+                        }
                     }
                 });
             });
@@ -930,10 +943,30 @@ fn shared_card(
         .interact(card.rect, card.id.with("open"), egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text("Open message");
-    let opened = open.clicked().then_some(MessageAction::OpenShare {
-        conversation_id,
+    let mut opened = open.clicked().then_some(MessageAction::OpenShare {
+        conversation_id: conversation_id.clone(),
         ts,
     });
+    // On top of the card: the place it was posted opens that channel.
+    if let (Some(rect), Some(name)) = (place_rect, &share.channel_name) {
+        let place = ui
+            .interact(rect, card.id.with("place"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!("Go to #{name}"));
+        if place.hovered() {
+            ui.painter().line_segment(
+                [rect.left_bottom(), rect.right_bottom()],
+                egui::Stroke::new(1.0, theme::LINK),
+            );
+        }
+        if place.clicked() {
+            opened = Some(MessageAction::OpenChannel {
+                conversation_id,
+                name: name.clone(),
+                thread_ts: share.thread_ts.clone(),
+            });
+        }
+    }
     (selecting, opened)
 }
 
@@ -1909,6 +1942,7 @@ mod tests {
             }])],
             channel_id: Some("C9".into()),
             thread_ts: Some("1.0".into()),
+            channel_name: Some("reflection-vend".into()),
         }];
         let mut images = ImageCache::new(service, ctx.clone());
         let mut edit = MessageEdit::new(message.ts.clone(), "draft edit".into());
@@ -1994,6 +2028,7 @@ mod tests {
             }])],
             channel_id: Some("C9".into()),
             thread_ts: Some("1.0".into()),
+            channel_name: Some("reflection-vend".into()),
         }];
         let mut images = ImageCache::new(service, ctx.clone());
         let card_text = std::cell::Cell::new(egui::Rect::NOTHING);

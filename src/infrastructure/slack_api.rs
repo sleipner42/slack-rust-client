@@ -775,6 +775,53 @@ impl SlackGateway for SlackHttpGateway {
         }
     }
 
+    fn conversation_info(&self, conversation_id: &str) -> Result<Option<Conversation>, SlackError> {
+        let body = self.call("conversations.info", &[("channel", conversation_id)])?;
+        Ok(crate::infrastructure::slack_parsing::parse_conversation(
+            &body["channel"],
+        ))
+    }
+
+    fn join_conversation(&self, conversation_id: &str) -> Result<(), SlackError> {
+        self.call("conversations.join", &[("channel", conversation_id)])
+            .map(|_| ())
+    }
+
+    fn conversation_members(&self, conversation_id: &str) -> Result<HashSet<String>, SlackError> {
+        let mut members = HashSet::new();
+        let mut cursor = String::new();
+        loop {
+            let body = self.call(
+                "conversations.members",
+                &[
+                    ("channel", conversation_id),
+                    ("limit", PAGE_SIZE),
+                    ("cursor", cursor.as_str()),
+                ],
+            )?;
+            members.extend(
+                body["members"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+            cursor = next_cursor(&body);
+            if cursor.is_empty() {
+                return Ok(members);
+            }
+        }
+    }
+
+    fn invite(&self, conversation_id: &str, user_ids: &[String]) -> Result<(), SlackError> {
+        self.call(
+            "conversations.invite",
+            &[("channel", conversation_id), ("users", &user_ids.join(","))],
+        )
+        .map(|_| ())
+    }
+
     fn permalink(&self, conversation_id: &str, ts: &str) -> Result<String, SlackError> {
         let body = self.call(
             "chat.getPermalink",

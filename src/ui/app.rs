@@ -72,6 +72,14 @@ pub fn run(
     )
 }
 
+/// People mentioned in a channel they are not in, offered an invite as
+/// Slack does.
+struct InvitePrompt {
+    target: ComposeTarget,
+    user_ids: Vec<String>,
+    inviting: bool,
+}
+
 struct ThreadView {
     target: ComposeTarget,
     messages: Vec<DisplayMessage>,
@@ -152,12 +160,25 @@ struct ChatApp {
     /// Messages already notified, and when the app started: replays never notify.
     notified: HashSet<String>,
     started: f64,
+    /// When to ask for the conversation list once more after a join: Slack
+    /// can announce a conversation before it lists it.
+    conversations_recheck: Option<Instant>,
+    /// Conversations with read states but missing from the list, already
+    /// reloaded for once.
+    unlisted: HashSet<String>,
+    invite: Option<InvitePrompt>,
+    /// A channel being joined.
+    joining: Option<String>,
 }
 
 enum UiEvent {
     WorkspaceLoaded(Result<Workspace, SlackError>),
     /// The conversation list again, and the revision it was asked at.
     ConversationsLoaded(u64, Result<Conversations, SlackError>),
+    /// Mentioned people who are not in the conversation they were mentioned in.
+    NotMembers(ComposeTarget, Vec<String>),
+    Invited(ComposeTarget, Result<(), SlackError>),
+    Joined(Conversation, Result<(), SlackError>),
     MessagesLoaded(ComposeTarget, Result<Vec<DisplayMessage>, SlackError>),
     MessagesCached(ComposeTarget, Vec<DisplayMessage>),
     MessagesPreview(ComposeTarget, Vec<DisplayMessage>),
@@ -292,9 +313,12 @@ impl eframe::App for ChatApp {
         let until_counts = self
             .counts_interval()
             .saturating_sub(self.last_counts.elapsed());
-        let next = until_activity.map_or(until_poll.min(until_counts), |until_activity| {
+        let mut next = until_activity.map_or(until_poll.min(until_counts), |until_activity| {
             until_poll.min(until_counts).min(until_activity)
         });
+        if let Some(at) = self.conversations_recheck {
+            next = next.min(at.saturating_duration_since(Instant::now()));
+        }
         ctx.request_repaint_after(next.max(Duration::from_secs(1)));
     }
 
@@ -518,6 +542,10 @@ impl ChatApp {
             live_connected: false,
             notified: HashSet::new(),
             started: chrono::Utc::now().timestamp() as f64,
+            conversations_recheck: None,
+            unlisted: HashSet::new(),
+            invite: None,
+            joining: None,
         };
         app.restore_drafts();
         app.load_workspace();
@@ -1098,11 +1126,15 @@ impl ChatApp {
             .frame(theme::composer_panel_frame())
             .show_separator_line(false)
             .show(ui, |ui| {
-                self.compose(
-                    ui,
-                    &target,
-                    &format!("Message {}", conversation_label(&conversation)),
-                );
+                if self.is_member(&conversation.id) {
+                    self.compose(
+                        ui,
+                        &target,
+                        &format!("Message {}", conversation_label(&conversation)),
+                    );
+                } else {
+                    self.join_bar(ui, &conversation);
+                }
             });
         let output = theme::timeline_frame()
             .show(ui, |ui| {
@@ -1407,6 +1439,7 @@ impl ChatApp {
     }
 
     fn compose(&mut self, ui: &mut egui::Ui, target: &ComposeTarget, hint: &str) {
+        self.invite_bar(ui, target);
         let draft = self.drafts.entry(target.clone()).or_default();
         if draft.text.is_empty()
             && draft.attachments.is_empty()
@@ -1449,7 +1482,140 @@ impl ChatApp {
                 &text,
                 &self.mention_tokens(&text, mentions),
             );
+            let mentioned = mentioned_users(&text);
             self.queue_message(target.clone(), text, files);
+            self.offer_invites(target.clone(), mentioned);
+        }
+    }
+
+    /// In place of the composer in a channel the user is not in.
+    fn join_bar(&mut self, ui: &mut egui::Ui, conversation: &Conversation) {
+        let joining = self.joining.as_deref() == Some(conversation.id.as_str());
+        let mut join = false;
+        ui.vertical_centered(|ui| {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "You are not in {}.",
+                    conversation_label(conversation)
+                ))
+                .color(theme::TEXT),
+            );
+            ui.add_space(4.0);
+            let label = if joining {
+                String::from("Joining…")
+            } else {
+                format!("Join {}", conversation_label(conversation))
+            };
+            join = ui.add_enabled(!joining, egui::Button::new(label)).clicked();
+            ui.add_space(4.0);
+        });
+        if join {
+            self.joining = Some(conversation.id.clone());
+            let conversation = conversation.clone();
+            self.spawn(move |service| {
+                let result = service.join_conversation(&conversation.id);
+                UiEvent::Joined(conversation, result)
+            });
+        }
+    }
+
+    /// After a message mentions people, find those not in the channel, to
+    /// offer to invite them.
+    fn offer_invites(&mut self, target: ComposeTarget, user_ids: Vec<String>) {
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        let channel = workspace
+            .conversations
+            .iter()
+            .find(|conversation| conversation.id == target.conversation_id)
+            .is_some_and(|conversation| !conversation.is_direct());
+        let user_ids: Vec<String> = user_ids
+            .into_iter()
+            .filter(|id| *id != workspace.self_user_id)
+            .collect();
+        if !channel || user_ids.is_empty() {
+            return;
+        }
+        self.spawn(move |service| {
+            // Without the member list there is nothing to offer.
+            let missing = service
+                .not_members(&target.conversation_id, user_ids)
+                .unwrap_or_default();
+            UiEvent::NotMembers(target, missing)
+        });
+    }
+
+    /// "Axel isn't in #general. Invite them?" above the composer.
+    fn invite_bar(&mut self, ui: &mut egui::Ui, target: &ComposeTarget) {
+        let Some(invite) = self
+            .invite
+            .as_ref()
+            .filter(|invite| invite.target == *target)
+        else {
+            return;
+        };
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        let names: Vec<String> = invite
+            .user_ids
+            .iter()
+            .map(|id| {
+                workspace
+                    .people
+                    .iter()
+                    .find(|person| person.id == *id)
+                    .map_or_else(|| id.clone(), |person| person.name.clone())
+            })
+            .collect();
+        let channel = workspace
+            .conversations
+            .iter()
+            .find(|conversation| conversation.id == target.conversation_id)
+            .map_or_else(|| String::from("this channel"), conversation_label);
+        let text = format!(
+            "{} {} in {channel}.",
+            join_names(&names),
+            if names.len() == 1 { "isn't" } else { "aren't" }
+        );
+        let inviting = invite.inviting;
+        let user_ids = invite.user_ids.clone();
+        let mut dismiss = false;
+        let mut send = false;
+        egui::Frame::new()
+            .stroke(egui::Stroke::new(1.0, theme::BORDER))
+            .corner_radius(2)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(egui::RichText::new(text).color(theme::TEXT));
+                    let label = if inviting {
+                        "Inviting…"
+                    } else if names.len() == 1 {
+                        "Invite them"
+                    } else {
+                        "Invite them all"
+                    };
+                    send = ui
+                        .add_enabled(!inviting, egui::Button::new(label))
+                        .clicked();
+                    dismiss = ui.button("Do nothing").clicked();
+                });
+            });
+        ui.add_space(6.0);
+        if dismiss {
+            self.invite = None;
+        } else if send {
+            if let Some(invite) = &mut self.invite {
+                invite.inviting = true;
+            }
+            let target = target.clone();
+            self.spawn(move |service| {
+                let result = service.invite(&target.conversation_id, &user_ids);
+                UiEvent::Invited(target, result)
+            });
         }
     }
 
@@ -1838,6 +2004,11 @@ impl ChatApp {
                 });
                 self.load_messages(target);
             }
+            MessageAction::OpenChannel {
+                conversation_id,
+                name,
+                thread_ts,
+            } => self.open_channel(&conversation_id, name, thread_ts),
             MessageAction::Download(attachment) => self.download(attachment),
             MessageAction::CopyImage(attachment) => self.copy_image(attachment),
             MessageAction::OpenImage(attachment) => self.view_attachment(attachment),
@@ -2160,6 +2331,10 @@ impl ChatApp {
     }
 
     fn mark_read(&mut self, conversation_id: String, ts: String) {
+        // Slack keeps no read marks for channels the user is not in.
+        if !self.is_member(&conversation_id) {
+            return;
+        }
         let already_read = self
             .workspace
             .as_ref()
@@ -2408,6 +2583,22 @@ impl ChatApp {
                 }
                 UiEvent::Counts(revision, result) => {
                     self.counts_loading = false;
+                    // Conversations joined without a live event, such as
+                    // while disconnected, show up in the counts first.
+                    if let (Some(workspace), Ok(states)) = (&self.workspace, &result) {
+                        let unlisted: Vec<String> = states
+                            .keys()
+                            .filter(|id| {
+                                !self.unlisted.contains(*id)
+                                    && !workspace.conversations.iter().any(|c| &c.id == *id)
+                            })
+                            .cloned()
+                            .collect();
+                        if !unlisted.is_empty() {
+                            self.unlisted.extend(unlisted);
+                            self.reload_conversations();
+                        }
+                    }
                     if revision == self.revision
                         && let (Some(workspace), Ok(states)) = (&mut self.workspace, result)
                     {
@@ -2431,10 +2622,59 @@ impl ChatApp {
                         }
                         self.rebuild_sidebar();
                     }
-                    Err(error) => {
-                        notify(&format!("Could not update the conversation list: {error}"))
+                    // Reloads happen in the background; try again later
+                    // rather than interrupt.
+                    Err(_) => {
+                        self.conversations_recheck = Some(Instant::now() + CONVERSATIONS_RETRY);
                     }
                 },
+                UiEvent::NotMembers(target, user_ids) => {
+                    if !user_ids.is_empty() {
+                        self.invite = Some(InvitePrompt {
+                            target,
+                            user_ids,
+                            inviting: false,
+                        });
+                    }
+                }
+                UiEvent::Invited(target, result) => {
+                    if self
+                        .invite
+                        .as_ref()
+                        .is_some_and(|invite| invite.target == target)
+                    {
+                        match result {
+                            Ok(()) => self.invite = None,
+                            Err(error) => {
+                                if let Some(invite) = &mut self.invite {
+                                    invite.inviting = false;
+                                }
+                                notify(&format!("Could not invite them: {error}"));
+                            }
+                        }
+                    }
+                }
+                UiEvent::Joined(conversation, result) => {
+                    self.joining = None;
+                    match result {
+                        Ok(()) => {
+                            if let Some(workspace) = &mut self.workspace
+                                && !workspace
+                                    .conversations
+                                    .iter()
+                                    .any(|c| c.id == conversation.id)
+                            {
+                                workspace.conversations.push(conversation);
+                            }
+                            self.rebuild_sidebar();
+                            self.reload_conversations();
+                        }
+                        Err(error) => notify(&format!(
+                            "Could not join {}: {error}",
+                            conversation_label(&conversation)
+                        )),
+                    }
+                }
                 UiEvent::Live(status) => self.live_event(status),
                 UiEvent::HuddleNamed {
                     conversation_id,
@@ -2514,7 +2754,9 @@ impl ChatApp {
                 self.live_connected = true;
                 self.last_counts = Instant::now() - self.counts_interval();
                 self.last_poll = Instant::now() - self.poll_interval();
-                // Catch draft changes made elsewhere while disconnected.
+                // Catch conversations joined and drafts changed elsewhere
+                // while disconnected.
+                self.reload_conversations();
                 if self.draft_sync.is_loaded() {
                     self.list_drafts();
                 }
@@ -2582,11 +2824,15 @@ impl ChatApp {
             LiveEvent::EmojiChanged => {
                 self.spawn(|service| UiEvent::EmojiLoaded(service.emoji_catalog()));
             }
-            LiveEvent::ConversationsChanged => {
-                let revision = self.revision;
-                self.spawn(move |service| {
-                    UiEvent::ConversationsLoaded(revision, service.conversations())
-                });
+            LiveEvent::ConversationsChanged => self.conversations_changed(),
+            LiveEvent::MemberJoined { user_id, .. } => {
+                if self
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|workspace| workspace.self_user_id == user_id)
+                {
+                    self.conversations_changed();
+                }
             }
             LiveEvent::HuddleChanged(huddle) => self.huddle_changed(huddle, false),
             LiveEvent::HuddleRinging {
@@ -2685,7 +2931,28 @@ impl ChatApp {
         }
     }
 
+    /// Ask for the conversation list again, now and once more shortly.
+    fn conversations_changed(&mut self) {
+        self.reload_conversations();
+        self.conversations_recheck = Some(Instant::now() + CONVERSATIONS_RECHECK);
+    }
+
+    fn reload_conversations(&mut self) {
+        if self.workspace.is_none() {
+            return;
+        }
+        let revision = self.revision;
+        self.spawn(move |service| UiEvent::ConversationsLoaded(revision, service.conversations()));
+    }
+
     fn poll(&mut self) {
+        if self
+            .conversations_recheck
+            .is_some_and(|at| Instant::now() >= at)
+        {
+            self.conversations_recheck = None;
+            self.reload_conversations();
+        }
         if self.last_poll.elapsed() >= self.poll_interval() {
             if let Some(conversation_id) = self
                 .selected
@@ -2882,6 +3149,42 @@ impl ChatApp {
         }) else {
             return;
         };
+        self.show_opened(conversation, thread_ts);
+    }
+
+    /// Open a channel by ID, even one the user is not in, as where a shared
+    /// message was posted.
+    fn open_channel(&mut self, conversation_id: &str, name: String, thread_ts: Option<String>) {
+        let conversation = self
+            .workspace
+            .as_ref()
+            .and_then(|workspace| {
+                workspace
+                    .conversations
+                    .iter()
+                    .find(|conversation| conversation.id == conversation_id)
+                    .cloned()
+            })
+            .unwrap_or(Conversation {
+                id: conversation_id.to_owned(),
+                name,
+                kind: crate::domain::model::ConversationKind::PublicChannel,
+            });
+        self.show_opened(conversation, thread_ts);
+    }
+
+    fn is_member(&self, conversation_id: &str) -> bool {
+        self.workspace.as_ref().is_none_or(|workspace| {
+            workspace
+                .conversations
+                .iter()
+                .any(|conversation| conversation.id == conversation_id)
+        })
+    }
+
+    fn show_opened(&mut self, conversation: Conversation, thread_ts: Option<String>) {
+        let conversation_id = conversation.id.clone();
+        let conversation_id = conversation_id.as_str();
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         self.switcher = None;
         self.picker = None;
@@ -3141,6 +3444,33 @@ fn preferred_people(workspace: &Workspace) -> Vec<String> {
         .collect()
 }
 
+/// The people a message's markup mentions, in order, once each.
+fn mentioned_users(markup: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for rest in markup.split("<@").skip(1) {
+        let Some(end) = rest.find(['>', '|']) else {
+            continue;
+        };
+        let id = &rest[..end];
+        if !id.is_empty()
+            && id.chars().all(|c| c.is_ascii_alphanumeric())
+            && !ids.iter().any(|known| known == id)
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    ids
+}
+
+/// "A", "A and B", "A, B and C".
+fn join_names(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
 fn target_of(conversation_id: &str) -> ComposeTarget {
     ComposeTarget {
         conversation_id: conversation_id.into(),
@@ -3275,6 +3605,8 @@ const POLL_INTERVAL: Duration = Duration::from_secs(10);
 const DRAFT_SAVE_INTERVAL: Duration = Duration::from_secs(1);
 const DRAFT_LIST_RETRY: Duration = Duration::from_secs(60);
 const COUNTS_INTERVAL: Duration = Duration::from_secs(30);
+const CONVERSATIONS_RECHECK: Duration = Duration::from_secs(5);
+const CONVERSATIONS_RETRY: Duration = Duration::from_secs(60);
 
 fn needs_attention(workspace: &Workspace, id: &str) -> bool {
     workspace.read_states.get(id).is_some_and(|state| {
@@ -3658,6 +3990,108 @@ mod tests {
         assert!(matches!(marked, (ref id, Ok(())) if id == "C1"));
         app.select(conversation(&app, "C2"));
         assert!(app.held_unread.is_none(), "leaving lets it be read again");
+    }
+
+    /// Wait for the app's next event of one kind, and hand it back to the app.
+    fn next_event(app: &mut ChatApp, wanted: impl Fn(&UiEvent) -> bool) {
+        let event = loop {
+            let event = app.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+            if wanted(&event) {
+                break event;
+            }
+        };
+        app.sender.send(event).unwrap();
+        app.drain_events();
+    }
+
+    #[test]
+    fn a_conversation_with_counts_but_not_listed_reloads_the_list() {
+        let mut app = app();
+        let workspace = app.workspace.as_mut().unwrap();
+        workspace.conversations.retain(|c| c.id != "C2");
+        let states = workspace.read_states.clone();
+        assert!(states.contains_key("C2"));
+        app.sender
+            .send(UiEvent::Counts(app.revision, Ok(states)))
+            .unwrap();
+        app.drain_events();
+        assert!(app.unlisted.contains("C2"), "reloads once for it");
+        next_event(&mut app, |event| {
+            matches!(event, UiEvent::ConversationsLoaded(..))
+        });
+        let workspace = app.workspace.as_ref().unwrap();
+        assert!(workspace.conversations.iter().any(|c| c.id == "C2"));
+    }
+
+    #[test]
+    fn joining_a_channel_yourself_reloads_the_list_and_others_joining_does_not() {
+        let mut app = app();
+        let me = app.workspace.as_ref().unwrap().self_user_id.clone();
+        let joined = |user_id: &str| {
+            LiveStatus::Event(Box::new(LiveEvent::MemberJoined {
+                conversation_id: "C3".into(),
+                user_id: user_id.into(),
+            }))
+        };
+        app.live_event(joined("U2"));
+        assert!(app.conversations_recheck.is_none());
+        app.live_event(joined(&me));
+        assert!(app.conversations_recheck.is_some(), "asks again shortly");
+    }
+
+    #[test]
+    fn mentioning_someone_outside_the_channel_offers_to_invite_them() {
+        let mut app = app();
+        let me = app.workspace.as_ref().unwrap().self_user_id.clone();
+        app.offer_invites(
+            target("C1"),
+            mentioned_users(&format!("<@U1> <@U2|riley> and <@{me}>")),
+        );
+        next_event(&mut app, |event| matches!(event, UiEvent::NotMembers(..)));
+        let invite = app.invite.as_ref().expect("offers an invite");
+        assert_eq!(invite.target, target("C1"));
+        assert_eq!(invite.user_ids, vec![String::from("U2")]);
+        app.sender
+            .send(UiEvent::Invited(target("C1"), Ok(())))
+            .unwrap();
+        app.drain_events();
+        assert!(app.invite.is_none(), "invited");
+    }
+
+    #[test]
+    fn mentions_and_names_read_naturally() {
+        assert_eq!(
+            mentioned_users("hi <@U1>, <@U2|bo> and <@U1> <#C1> <@>"),
+            vec![String::from("U1"), String::from("U2")]
+        );
+        let names =
+            |names: &[&str]| join_names(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        assert_eq!(names(&["A"]), "A");
+        assert_eq!(names(&["A", "B"]), "A and B");
+        assert_eq!(names(&["A", "B", "C"]), "A, B and C");
+    }
+
+    #[test]
+    fn a_channel_you_are_not_in_opens_to_read_and_join() {
+        let mut app = app();
+        app.open_channel("C9", "announcements".into(), Some("5.0".into()));
+        assert_eq!(app.selected.as_ref().map(|c| c.id.as_str()), Some("C9"));
+        assert_eq!(
+            app.thread.as_ref().map(|thread| thread.target.clone()),
+            Some(ComposeTarget {
+                conversation_id: "C9".into(),
+                thread_ts: Some("5.0".into()),
+            })
+        );
+        assert!(!app.is_member("C9"));
+        app.mark_read("C9".into(), "9.0".into());
+        assert!(app.read_loading.is_empty(), "no read marks outside it");
+        let conversation = app.selected.clone().unwrap();
+        app.sender
+            .send(UiEvent::Joined(conversation, Ok(())))
+            .unwrap();
+        app.drain_events();
+        assert!(app.is_member("C9"));
     }
 
     #[test]

@@ -236,6 +236,11 @@ pub enum LiveEvent {
     EmojiChanged,
     /// The user joined or left a conversation, or one of theirs was renamed.
     ConversationsChanged,
+    /// Someone joined a conversation the user is in, or the user joined one.
+    MemberJoined {
+        conversation_id: String,
+        user_id: String,
+    },
     /// A draft was saved, here or in another Slack client.
     DraftSaved(RemoteDraft),
     /// A draft was sent or discarded.

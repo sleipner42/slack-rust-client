@@ -14,6 +14,8 @@ pub struct DemoGateway {
     pub upload_completions: Mutex<Vec<TestUploadCompletion>>,
     pub completion_failure: Mutex<Option<bool>>,
     pub upload_confirmed_ts: Mutex<Option<String>>,
+    /// People added to channels, by channel.
+    pub invites: Mutex<Vec<(String, Vec<String>)>>,
     messages: Mutex<HashMap<String, Vec<Message>>>,
     states: Mutex<HashMap<String, ReadState>>,
 }
@@ -189,6 +191,7 @@ impl DemoGateway {
             activity_reads: Mutex::new(Vec::new()),
             messages: Mutex::new(messages),
             states: Mutex::new(states),
+            invites: Mutex::new(Vec::new()),
         }
     }
 }
@@ -492,6 +495,37 @@ impl SlackGateway for DemoGateway {
                     .retain(|attachment| attachment.file_id.as_deref() != Some(file_id));
             }
         }
+        Ok(())
+    }
+
+    fn conversation_info(&self, conversation_id: &str) -> Result<Option<Conversation>, SlackError> {
+        // A channel the demo user is not in.
+        Ok((conversation_id == "C9").then(|| Conversation {
+            id: "C9".into(),
+            name: "announcements".into(),
+            kind: ConversationKind::PublicChannel,
+        }))
+    }
+
+    fn join_conversation(&self, _conversation_id: &str) -> Result<(), SlackError> {
+        Ok(())
+    }
+
+    fn conversation_members(&self, conversation_id: &str) -> Result<HashSet<String>, SlackError> {
+        // U2 is not in #general.
+        let members: &[&str] = if conversation_id == "C1" {
+            &["UME", "U1"]
+        } else {
+            &["UME", "U1", "U2"]
+        };
+        Ok(members.iter().map(|id| id.to_string()).collect())
+    }
+
+    fn invite(&self, conversation_id: &str, user_ids: &[String]) -> Result<(), SlackError> {
+        self.invites
+            .lock()
+            .unwrap()
+            .push((conversation_id.into(), user_ids.to_vec()));
         Ok(())
     }
 

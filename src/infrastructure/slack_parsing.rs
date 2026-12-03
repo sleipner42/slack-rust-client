@@ -237,6 +237,10 @@ pub fn parse_live_event(event: &Value) -> Option<LiveEvent> {
         | "group_archive" | "channel_unarchive" | "group_unarchive" => {
             Some(LiveEvent::ConversationsChanged)
         }
+        "member_joined_channel" => Some(LiveEvent::MemberJoined {
+            conversation_id: event["channel"].as_str()?.to_owned(),
+            user_id: event["user"].as_str()?.to_owned(),
+        }),
         "draft_create" | "draft_update" => Some(match parse_draft(&event["draft"]) {
             Some(draft) => LiveEvent::DraftSaved(draft),
             // Sent, scheduled or no longer tied to one conversation.
@@ -550,7 +554,7 @@ fn parse_message_event(event: &Value) -> Option<LiveEvent> {
     }
 }
 
-fn parse_conversation(item: &Value) -> Option<Conversation> {
+pub fn parse_conversation(item: &Value) -> Option<Conversation> {
     let id = item["id"].as_str()?.to_string();
     if item["is_im"].as_bool() == Some(true) {
         if item["is_user_deleted"].as_bool() == Some(true) {
@@ -1034,6 +1038,20 @@ mod todo_tests {
         assert_eq!(states["C1"].mention_count, 0);
         assert!(states["C2"].has_unreads);
         assert_eq!(states["C2"].mention_count, 1);
+    }
+
+    #[test]
+    fn someone_joining_a_channel_names_them_and_the_channel() {
+        assert_eq!(
+            parse_live_event(&json!({
+                "type": "member_joined_channel", "user": "U1", "channel": "C1",
+                "channel_type": "C", "team": "T1"
+            })),
+            Some(LiveEvent::MemberJoined {
+                conversation_id: "C1".into(),
+                user_id: "U1".into(),
+            })
+        );
     }
 
     #[test]

@@ -53,6 +53,9 @@ pub struct DisplayShare {
     pub channel_id: Option<String>,
     #[serde(default)]
     pub thread_ts: Option<String>,
+    /// The channel it was posted in, when known.
+    #[serde(default)]
+    pub channel_name: Option<String>,
 }
 
 impl DisplayMessage {
@@ -94,6 +97,8 @@ pub struct ChatService {
     self_user_id: Mutex<String>,
     profiles: Mutex<HashMap<String, UserProfile>>,
     conversation_names: Mutex<HashMap<String, String>>,
+    /// Conversations already asked about by ID, so each is asked once.
+    looked_up: Mutex<HashSet<String>>,
 }
 
 impl ChatService {
@@ -373,6 +378,7 @@ impl ChatService {
             self_user_id: Mutex::new(String::new()),
             profiles: Mutex::new(HashMap::new()),
             conversation_names: Mutex::new(HashMap::new()),
+            looked_up: Mutex::new(HashSet::new()),
         }
     }
 
@@ -424,6 +430,52 @@ impl ChatService {
             sections: self.gateway.list_sections()?,
             read_states: self.gateway.read_states()?,
         })
+    }
+
+    /// Join a public channel the user is not in yet.
+    pub fn join_conversation(&self, conversation_id: &str) -> Result<(), SlackError> {
+        self.gateway.join_conversation(conversation_id)
+    }
+
+    /// Those of `user_ids` who are not in the conversation.
+    pub fn not_members(
+        &self,
+        conversation_id: &str,
+        user_ids: Vec<String>,
+    ) -> Result<Vec<String>, SlackError> {
+        let members = self.gateway.conversation_members(conversation_id)?;
+        Ok(user_ids
+            .into_iter()
+            .filter(|id| !members.contains(id))
+            .collect())
+    }
+
+    /// Add people to a channel.
+    pub fn invite(&self, conversation_id: &str, user_ids: &[String]) -> Result<(), SlackError> {
+        self.gateway.invite(conversation_id, user_ids)
+    }
+
+    /// Learn the names of channels that shared messages came from but the
+    /// user is not in, so the cards can say where they were posted.
+    fn name_share_channels(&self, messages: &[Message]) {
+        let missing: Vec<String> = {
+            let names = lock(&self.conversation_names);
+            let mut looked_up = lock(&self.looked_up);
+            messages
+                .iter()
+                .flat_map(|message| &message.shares)
+                .filter_map(|share| share.channel_id.clone())
+                .filter(|id| !id.starts_with('D') && !names.contains_key(id))
+                .filter(|id| looked_up.insert(id.clone()))
+                .collect()
+        };
+        for id in missing {
+            if let Ok(Some(conversation)) = self.gateway.conversation_info(&id)
+                && !conversation.is_direct()
+            {
+                lock(&self.conversation_names).insert(id, conversation.name);
+            }
+        }
     }
 
     /// Join a conversation's huddle, or start one there.
@@ -532,8 +584,10 @@ impl ChatService {
             .iter_mut()
             .for_each(DisplayMessage::update_layout_key);
         preview(initial);
+        let messages_for_names = messages.clone();
         thread::scope(|scope| {
             scope.spawn(|| self.prefetch_profiles(&user_ids));
+            scope.spawn(|| self.name_share_channels(&messages_for_names));
             self.gateway.enrich_messages(&mut messages);
         });
         let messages = self.display_cached_all(&messages);
@@ -547,6 +601,7 @@ impl ChatService {
         thread_ts: &str,
     ) -> Result<Vec<DisplayMessage>, SlackError> {
         let messages = self.gateway.fetch_replies(conversation_id, thread_ts)?;
+        self.name_share_channels(&messages);
         let messages = self.display_all(&messages);
         self.cache_messages(conversation_id, Some(thread_ts), &messages);
         Ok(messages)
@@ -1008,7 +1063,7 @@ fn display_share(
         .as_deref()
         .map(|id| (id, names.conversation_name(id)))
         .filter(|(id, name)| id != name);
-    let context = match channel {
+    let context = match channel.clone() {
         Some((id, name)) => {
             let place = if id.starts_with('D') {
                 String::from("a direct message")
@@ -1034,6 +1089,9 @@ fn display_share(
         blocks: parse_message_text(&share.text, names),
         channel_id: share.channel_id.clone(),
         thread_ts: share.thread_ts.clone(),
+        channel_name: channel
+            .filter(|(id, _)| !id.starts_with('D'))
+            .map(|(_, name)| name),
     }
 }
 
@@ -1092,6 +1150,68 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn shares_from_channels_you_are_not_in_name_the_channel() {
+        let service = ChatService::new(Arc::new(DemoGateway::new()));
+        service.load_workspace().unwrap();
+        let share = |channel: &str| SharedMessage {
+            author: Author::Named("Someone".into()),
+            avatar_url: None,
+            ts: Some("1.0".into()),
+            channel_id: Some(channel.into()),
+            in_thread: true,
+            thread_ts: Some("1.0".into()),
+            footer: Some("Thread in Slack Conversation".into()),
+            text: "hello".into(),
+        };
+        let message = Message {
+            client_msg_id: None,
+            ts: "2.0".into(),
+            author: Author::User("U1".into()),
+            text: "look".into(),
+            thread_ts: None,
+            reply_count: 0,
+            reactions: Vec::new(),
+            attachments: Vec::new(),
+            shares: vec![share("C9"), share("C404")],
+            edited: false,
+            huddle: None,
+        };
+        service.name_share_channels(std::slice::from_ref(&message));
+        let shown = service.display(&message);
+        assert_eq!(
+            shown.shares[0].context.as_deref(),
+            Some("Thread in #announcements")
+        );
+        assert_eq!(
+            shown.shares[0].channel_name.as_deref(),
+            Some("announcements")
+        );
+        assert_eq!(
+            shown.shares[1].context.as_deref(),
+            Some("Thread in Slack Conversation"),
+            "Slack's caption when the channel stays unknown"
+        );
+        assert_eq!(shown.shares[1].channel_name, None);
+    }
+
+    #[test]
+    fn only_people_outside_a_channel_are_offered_an_invite() {
+        let service = ChatService::new(Arc::new(DemoGateway::new()));
+        assert_eq!(
+            service
+                .not_members("C1", vec!["U1".into(), "U2".into()])
+                .unwrap(),
+            vec![String::from("U2")]
+        );
+        assert!(
+            service
+                .not_members("C2", vec!["U2".into()])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

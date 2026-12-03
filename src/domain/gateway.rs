@@ -176,6 +176,32 @@ pub trait SlackGateway: Send + Sync {
             "Sharing messages is unavailable for this workspace.".into(),
         ))
     }
+    /// A conversation the user may not be in, such as where a shared message
+    /// was posted; `None` when Slack will not say.
+    fn conversation_info(
+        &self,
+        _conversation_id: &str,
+    ) -> Result<Option<Conversation>, SlackError> {
+        Ok(None)
+    }
+    /// Join a public channel.
+    fn join_conversation(&self, _conversation_id: &str) -> Result<(), SlackError> {
+        Err(SlackError(
+            "Joining channels is unavailable for this workspace.".into(),
+        ))
+    }
+    /// Who is in a conversation.
+    fn conversation_members(&self, _conversation_id: &str) -> Result<HashSet<String>, SlackError> {
+        Err(SlackError(
+            "Channel members are unavailable for this workspace.".into(),
+        ))
+    }
+    /// Add people to a channel.
+    fn invite(&self, _conversation_id: &str, _user_ids: &[String]) -> Result<(), SlackError> {
+        Err(SlackError(
+            "Inviting people is unavailable for this workspace.".into(),
+        ))
+    }
     fn mark_read(&self, conversation_id: &str, ts: &str) -> Result<(), SlackError>;
     fn set_reaction(
         &self,
