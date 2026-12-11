@@ -225,6 +225,15 @@ fn parse_share(attachment: &Value) -> SharedMessage {
         thread_ts,
         footer: attachment["footer"].as_str().map(str::to_owned),
         text: super::block_text::shared_text(attachment),
+        attachments: match parse_attachments(&attachment["files"]) {
+            files if files.is_empty() => attachment["message_blocks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|entry| parse_attachments(&entry["message"]["files"]))
+                .collect(),
+            files => files,
+        },
     }
 }
 
@@ -685,6 +694,21 @@ pub fn parse_attachment(item: &Value) -> Attachment {
         || VIDEO_EXTENSIONS
             .iter()
             .any(|extension| name.to_lowercase().ends_with(&format!(".{extension}")));
+    // Only for files Slack described: one it withheld has no name yet.
+    let document = item["name"]
+        .as_str()
+        .filter(|_| item["id"].is_string() && !is_image && !video)
+        .and_then(|name| {
+            item["pretty_type"]
+                .as_str()
+                .filter(|kind| !kind.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    name.rsplit_once('.')
+                        .map(|(_, extension)| extension.to_uppercase())
+                })
+                .or_else(|| Some(String::from("File")))
+        });
     let preview = std::iter::once("thumb_video")
         .filter(|_| video)
         .chain(PREVIEW_KEYS)
@@ -707,15 +731,18 @@ pub fn parse_attachment(item: &Value) -> Attachment {
         width: item["original_w"]
             .as_u64()
             .or(item["thumb_video_w"].as_u64())
+            .or(item["thumb_pdf_w"].as_u64())
             .or(item["image_width"].as_u64())
             .map(|w| w as u32),
         height: item["original_h"]
             .as_u64()
             .or(item["thumb_video_h"].as_u64())
+            .or(item["thumb_pdf_h"].as_u64())
             .or(item["image_height"].as_u64())
             .map(|h| h as u32),
         preview_pending: false,
         video,
+        document,
     }
 }
 
@@ -731,7 +758,7 @@ const COUNT_GROUPS: [&str; 3] = ["channels", "mpims", "ims"];
 const ALIAS_PREFIX: &str = "alias:";
 const MAX_ALIAS_DEPTH: usize = 4;
 const VIDEO_EXTENSIONS: [&str; 5] = ["mp4", "mov", "m4v", "webm", "mkv"];
-const PREVIEW_KEYS: [&str; 9] = [
+const PREVIEW_KEYS: [&str; 10] = [
     "thumb_720",
     "thumb_480",
     "thumb_360",
@@ -741,6 +768,7 @@ const PREVIEW_KEYS: [&str; 9] = [
     "thumb_url",
     "thumb_160",
     "thumb_80",
+    "thumb_pdf",
 ];
 const HIDDEN_SUBTYPES: [&str; 6] = [
     "channel_join",
@@ -831,8 +859,45 @@ mod tests {
                 thread_ts: Some("1.0".into()),
                 footer: None,
                 text: "<@U3> Out of interest".into(),
+                attachments: Vec::new(),
             }]
         );
+    }
+
+    #[test]
+    fn documents_keep_their_kind_and_first_page_also_when_shared() {
+        let pdf = json!({
+            "id": "F1", "name": "review.pdf", "mimetype": "application/pdf",
+            "pretty_type": "PDF", "url_private": "https://files.slack.com/review.pdf",
+            "thumb_pdf": "https://files.slack.com/review_thumb.png",
+            "thumb_pdf_w": 909, "thumb_pdf_h": 1286
+        });
+        let message = parse_message(&json!({
+            "ts": "2.0", "user": "U1", "text": "", "files": [pdf.clone()],
+            "attachments": [
+                {"is_share": true, "ts": "1.0", "channel_id": "C9", "text": "a", "files": [pdf.clone()]},
+                {"is_msg_unfurl": true, "ts": "1.0", "channel_id": "C9",
+                 "message_blocks": [{"message": {"blocks": [], "files": [pdf]}}]}
+            ]
+        }))
+        .unwrap();
+        let file = &message.attachments[0];
+        assert_eq!(file.document.as_deref(), Some("PDF"));
+        assert!(file.is_pdf());
+        assert_eq!(
+            file.preview_url.as_deref(),
+            Some("https://files.slack.com/review_thumb.png")
+        );
+        assert_eq!((file.width, file.height), (Some(909), Some(1286)));
+        assert_eq!(
+            message.attachments.len(),
+            1,
+            "shared files stay in the share"
+        );
+        for share in &message.shares {
+            assert_eq!(&share.attachments, &message.attachments);
+        }
+        assert_eq!(message.shares.len(), 2);
     }
 
     #[test]

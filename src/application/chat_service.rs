@@ -56,6 +56,8 @@ pub struct DisplayShare {
     /// The channel it was posted in, when known.
     #[serde(default)]
     pub channel_name: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
 }
 
 impl DisplayMessage {
@@ -572,7 +574,14 @@ impl ChatService {
         let user_ids = referenced_users(&messages);
         self.restore_profiles(&user_ids);
         let mut initial = self.display_cached_all(&messages);
-        for attachment in initial.iter_mut().flat_map(|m| &mut m.attachments) {
+        for attachment in initial.iter_mut().flat_map(|message| {
+            message.attachments.iter_mut().chain(
+                message
+                    .shares
+                    .iter_mut()
+                    .flat_map(|share| &mut share.attachments),
+            )
+        }) {
             attachment.preview_pending = attachment.file_id.is_some()
                 && attachment.preview_url.is_none()
                 && (attachment.name == "image"
@@ -1092,6 +1101,7 @@ fn display_share(
         channel_name: channel
             .filter(|(id, _)| !id.starts_with('D'))
             .map(|(_, name)| name),
+        attachments: share.attachments.clone(),
     }
 }
 
@@ -1165,6 +1175,7 @@ mod tests {
             thread_ts: Some("1.0".into()),
             footer: Some("Thread in Slack Conversation".into()),
             text: "hello".into(),
+            attachments: Vec::new(),
         };
         let message = Message {
             client_msg_id: None,

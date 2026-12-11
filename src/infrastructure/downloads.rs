@@ -126,7 +126,7 @@ pub fn open_with_default_app(path: &Path) -> Result<(), SlackError> {
         match child.try_wait() {
             Ok(Some(status)) if !status.success() => {
                 return Err(SlackError(format!(
-                    "No app is set up to play {}. Install a video player such as mpv.",
+                    "No app is set up to open {} files.",
                     path.extension()
                         .and_then(|extension| extension.to_str())
                         .unwrap_or("this file")

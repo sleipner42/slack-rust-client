@@ -1681,6 +1681,7 @@ impl ChatApp {
                 height: None,
                 preview_pending: false,
                 video: false,
+                document: None,
             })
             .collect();
         let request = SendRequest {
@@ -2022,15 +2023,15 @@ impl ChatApp {
     }
 
     fn view_attachment(&mut self, attachment: crate::domain::model::Attachment) {
-        if attachment.video {
-            self.play_video(attachment);
+        if attachment.video || attachment.is_pdf() {
+            self.open_externally(attachment);
         } else {
             self.image_viewer = Some(ImageViewer::new(attachment));
         }
     }
 
-    /// Fetch a video once and hand it to the system's default video player.
-    fn play_video(&mut self, attachment: crate::domain::model::Attachment) {
+    /// Fetch a video or PDF once and hand it to the system's default app.
+    fn open_externally(&mut self, attachment: crate::domain::model::Attachment) {
         let Some(url) = attachment.full_url.clone() else {
             return;
         };
@@ -2545,7 +2546,7 @@ impl ChatApp {
                     let opening = crate::ui::message_view::video_opening_id(&attachment);
                     self.ctx.data_mut(|data| data.remove_temp::<bool>(opening));
                     if let Err(error) = result {
-                        notify(&format!("Could not play {}: {error}", attachment.name));
+                        notify(&format!("Could not open {}: {error}", attachment.name));
                     }
                 }
                 UiEvent::OpenFromNotification {

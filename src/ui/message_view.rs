@@ -447,20 +447,10 @@ fn message_row(
                     for attachment in &message.attachments {
                         ui.add_space(4.0);
                         let deletable = can_delete(message, context);
-                        match attachment_view(ui, attachment, context.images, deletable) {
-                            Some(AttachmentClick::View) => {
-                                action = Some(MessageAction::OpenImage(attachment.clone()));
-                            }
-                            Some(AttachmentClick::Download) => {
-                                action = Some(MessageAction::Download(attachment.clone()));
-                            }
-                            Some(AttachmentClick::CopyImage) => {
-                                action = Some(MessageAction::CopyImage(attachment.clone()));
-                            }
-                            Some(AttachmentClick::Delete) => {
-                                action = Some(MessageAction::DeleteFile(attachment.clone()));
-                            }
-                            None => {}
+                        if let Some(click) =
+                            attachment_view(ui, attachment, context.images, deletable)
+                        {
+                            action = Some(attachment_action(click, attachment));
                         }
                     }
                     if !message.reactions.is_empty()
@@ -847,6 +837,16 @@ fn header_label(ui: &mut egui::Ui, text: RichText, offscreen: &egui::Ui) -> egui
     crate::ui::rich_text::selectable_label(ui, egui::Label::new(text), Some(offscreen))
 }
 
+fn attachment_action(click: AttachmentClick, attachment: &Attachment) -> MessageAction {
+    let attachment = attachment.clone();
+    match click {
+        AttachmentClick::View => MessageAction::OpenImage(attachment),
+        AttachmentClick::Download => MessageAction::Download(attachment),
+        AttachmentClick::CopyImage => MessageAction::CopyImage(attachment),
+        AttachmentClick::Delete => MessageAction::DeleteFile(attachment),
+    }
+}
+
 /// A shared message or pasted message link, quoted as a card like Slack does.
 fn shared_card(
     ui: &mut egui::Ui,
@@ -857,6 +857,8 @@ fn shared_card(
     let mut selecting = false;
     let mut header_selecting = false;
     let mut place_rect = None;
+    let mut file_action = None;
+    let mut files_top = None;
     ui.add_space(4.0);
     let card = egui::Frame::new()
         .stroke(egui::Stroke::new(1.0, theme::BORDER))
@@ -929,6 +931,13 @@ fn shared_card(
                     context.images,
                     Some(offscreen),
                 );
+            for attachment in &share.attachments {
+                ui.add_space(4.0);
+                files_top.get_or_insert(ui.cursor().top());
+                if let Some(click) = attachment_view(ui, attachment, context.images, false) {
+                    file_action = Some(attachment_action(click, attachment));
+                }
+            }
         })
         .response;
     let target = share
@@ -936,11 +945,16 @@ fn shared_card(
         .clone()
         .zip(share.thread_ts.clone().or(share.ts.clone()));
     let Some((conversation_id, ts)) = target else {
-        return (selecting, None);
+        return (selecting, file_action);
     };
-    // Added last so a click anywhere opens it; drags still select the text beneath.
+    // Added last so a click anywhere opens it; drags still select the text
+    // beneath. Files below the text have clicks of their own.
+    let mut open_rect = card.rect;
+    if let Some(top) = files_top {
+        open_rect.max.y = top;
+    }
     let open = ui
-        .interact(card.rect, card.id.with("open"), egui::Sense::click())
+        .interact(open_rect, card.id.with("open"), egui::Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text("Open message");
     let mut opened = open.clicked().then_some(MessageAction::OpenShare {
@@ -967,7 +981,7 @@ fn shared_card(
             });
         }
     }
-    (selecting, opened)
+    (selecting, file_action.or(opened))
 }
 
 fn quick_reaction_button(
@@ -1199,7 +1213,7 @@ pub(super) fn image_menu(
 ) -> Option<AttachmentClick> {
     let mut click = None;
     response.context_menu(|ui| {
-        if !attachment.video && ui.button("Copy image").clicked() {
+        if !attachment.video && attachment.document.is_none() && ui.button("Copy image").clicked() {
             click = Some(AttachmentClick::CopyImage);
             ui.close();
         }
@@ -1227,12 +1241,162 @@ pub(super) fn image_menu(
     click
 }
 
+/// A document: its name and kind, over its first page when Slack has a
+/// picture of it. Clicking opens a PDF and downloads anything else.
+fn document_card(
+    ui: &mut egui::Ui,
+    attachment: &Attachment,
+    kind: &str,
+    images: &mut ImageCache,
+    deletable: bool,
+) -> Option<AttachmentClick> {
+    let width = ui.available_width().min(DOCUMENT_WIDTH);
+    let page = attachment.preview_url.as_deref().map(|url| {
+        let ratio = match (attachment.width, attachment.height) {
+            (Some(w), Some(h)) if w > 0 && h > 0 => h as f32 / w as f32,
+            _ => 1.0,
+        };
+        (url, (width * ratio).min(DOCUMENT_PAGE_HEIGHT))
+    });
+    let height = DOCUMENT_HEADER_HEIGHT + page.map_or(0.0, |(_, height)| height);
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &attachment.name)
+    });
+    let opening = attachment.is_pdf() && video_opening(ui.ctx(), attachment);
+    if ui.is_rect_visible(rect) {
+        let header = egui::Rect::from_min_size(rect.min, egui::vec2(width, DOCUMENT_HEADER_HEIGHT));
+        ui.painter().rect_filled(rect, 6.0, theme::SURFACE);
+        let badge = egui::Rect::from_min_size(
+            header.min + egui::vec2(10.0, 10.0),
+            egui::Vec2::splat(DOCUMENT_HEADER_HEIGHT - 20.0),
+        );
+        ui.painter().rect_filled(
+            badge,
+            4.0,
+            if attachment.is_pdf() {
+                theme::DANGER
+            } else {
+                theme::BADGE
+            },
+        );
+        let extension: String = attachment
+            .name
+            .rsplit_once('.')
+            .map_or("FILE", |(_, extension)| extension)
+            .chars()
+            .take(4)
+            .collect();
+        ui.painter().text(
+            badge.center(),
+            egui::Align2::CENTER_CENTER,
+            extension.to_uppercase(),
+            egui::FontId::proportional(10.0),
+            egui::Color32::WHITE,
+        );
+        let text = egui::Rect::from_min_max(
+            egui::pos2(badge.right() + 10.0, badge.top()),
+            egui::pos2(header.right() - 10.0, badge.bottom()),
+        );
+        let caption = if opening { "Opening…" } else { kind };
+        for (line, font, color, align) in [
+            (
+                attachment.name.as_str(),
+                egui::TextStyle::Body,
+                theme::TEXT_STRONG,
+                egui::Align2::LEFT_TOP,
+            ),
+            (
+                caption,
+                egui::TextStyle::Small,
+                theme::TEXT_MUTED,
+                egui::Align2::LEFT_BOTTOM,
+            ),
+        ] {
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                line.to_owned(),
+                font.resolve(ui.style()),
+                color,
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(text.width());
+            let galley = ui.painter().layout_job(job);
+            let at = align.align_size_within_rect(galley.size(), text).min;
+            ui.painter().galley(at, galley, color);
+        }
+        if let Some((url, page_height)) = page {
+            let area =
+                egui::Rect::from_min_size(header.left_bottom(), egui::vec2(width, page_height));
+            if let Some(image) = images.image(url) {
+                // The top of the page, across the whole card.
+                let shown = image.size().map_or(1.0, |size| {
+                    (page_height / (width * size.y / size.x.max(1.0))).min(1.0)
+                });
+                image
+                    .uv(egui::Rect::from_min_max(
+                        egui::Pos2::ZERO,
+                        egui::pos2(1.0, shown),
+                    ))
+                    .corner_radius(egui::CornerRadius {
+                        sw: 6,
+                        se: 6,
+                        ..Default::default()
+                    })
+                    .paint_at(ui, area);
+            } else {
+                ui.painter().text(
+                    area.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if images.failed(url) {
+                        "Preview unavailable"
+                    } else {
+                        "Loading preview…"
+                    },
+                    egui::TextStyle::Small.resolve(ui.style()),
+                    theme::TEXT_MUTED,
+                );
+            }
+        }
+        ui.painter().rect_stroke(
+            rect,
+            6.0,
+            egui::Stroke::new(
+                1.0,
+                if response.hovered() {
+                    theme::LINK
+                } else {
+                    theme::BORDER
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let menu = image_menu(&response, attachment, deletable);
+    let (hint, click) = if attachment.is_pdf() {
+        ("Open in your PDF viewer", AttachmentClick::View)
+    } else {
+        (
+            "Download to your Downloads folder",
+            AttachmentClick::Download,
+        )
+    };
+    let clicked = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hint)
+        .clicked();
+    menu.or(clicked.then_some(click))
+}
+
 pub(super) fn attachment_view(
     ui: &mut egui::Ui,
     attachment: &Attachment,
     images: &mut ImageCache,
     deletable: bool,
 ) -> Option<AttachmentClick> {
+    if let Some(kind) = &attachment.document
+        && attachment.full_url.is_some()
+    {
+        return document_card(ui, attachment, kind, images, deletable);
+    }
     let mut open = false;
     let mut menu = None;
     let target = attachment
@@ -1545,6 +1709,9 @@ fn local_time(ts: &str) -> DateTime<Local> {
 
 const AVATAR_SIZE: f32 = 28.0;
 const SHARE_AVATAR_SIZE: f32 = 32.0;
+const DOCUMENT_WIDTH: f32 = 420.0;
+const DOCUMENT_HEADER_HEIGHT: f32 = 52.0;
+const DOCUMENT_PAGE_HEIGHT: f32 = 220.0;
 const SHARE_MAX_WIDTH: f32 = 720.0;
 const GROUP_WINDOW_SECONDS: f64 = 5.0 * 60.0;
 
@@ -1758,6 +1925,7 @@ mod tests {
             height: None,
             preview_pending: true,
             video: false,
+            document: None,
         };
         let mut frame = |attachment: &Attachment, width| {
             let mut height = 0.0;
@@ -1943,6 +2111,7 @@ mod tests {
             channel_id: Some("C9".into()),
             thread_ts: Some("1.0".into()),
             channel_name: Some("reflection-vend".into()),
+            attachments: Vec::new(),
         }];
         let mut images = ImageCache::new(service, ctx.clone());
         let mut edit = MessageEdit::new(message.ts.clone(), "draft edit".into());
@@ -2008,6 +2177,106 @@ mod tests {
     }
 
     #[test]
+    fn a_file_in_a_shared_message_has_its_own_click() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let service = Arc::new(ChatService::new(Arc::new(DemoGateway::new())));
+        let workspace = service.load_workspace().unwrap();
+        let mut message = service.messages("C1").unwrap().remove(0);
+        message.attachments.clear();
+        message.reactions.clear();
+        let mut images = ImageCache::new(service, ctx.clone());
+        let file = |name: &str| Attachment {
+            file_id: Some(name.into()),
+            name: name.into(),
+            preview_url: Some("demo://preview.png".into()),
+            full_url: Some("demo://file".into()),
+            permalink: None,
+            width: Some(900),
+            height: Some(1200),
+            preview_pending: false,
+            video: false,
+            document: Some("Document".into()),
+        };
+        for name in ["review.pdf", "notes.docx"] {
+            message.shares = vec![DisplayShare {
+                author: "Radu".into(),
+                avatar_url: None,
+                ts: Some("1.5".into()),
+                context: None,
+                blocks: vec![],
+                channel_id: Some("C9".into()),
+                thread_ts: None,
+                channel_name: None,
+                attachments: vec![file(name)],
+            }];
+            let mut at = egui::Pos2::ZERO;
+            let mut frame = |pressed: Option<bool>| {
+                let mut events = vec![egui::Event::PointerMoved(at)];
+                events.extend(pressed.map(|pressed| egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }));
+                let mut action = None;
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(700.0, 700.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        action = message_list(
+                            ui,
+                            "share_file",
+                            std::slice::from_ref(&message),
+                            &mut MessageContext {
+                                huddles: &Default::default(),
+                                huddle_call: None,
+                                people: &[],
+                                preferred: &[],
+                                emoji: &workspace.emoji,
+                                images: &mut images,
+                                self_user_id: "me",
+                                allow_threads: true,
+                                outbox: &Outbox::default(),
+                                new_after: None,
+                                edit: None,
+                            },
+                        )
+                        .action;
+                    },
+                );
+                output.textures_delta.clear();
+                for clipped in &output.shapes {
+                    if let egui::Shape::Text(text) = &clipped.shape
+                        && text.galley.text() == name
+                    {
+                        at = text.visual_bounding_rect().center();
+                    }
+                }
+                (action, at)
+            };
+            frame(None);
+            let (_, found) = frame(None);
+            assert!(found != egui::Pos2::ZERO, "{name} is shown");
+            frame(None);
+            frame(Some(true));
+            let (action, _) = frame(Some(false));
+            match name {
+                "review.pdf" => assert!(
+                    matches!(&action, Some(MessageAction::OpenImage(file)) if file.is_pdf())
+                ),
+                _ => assert!(matches!(&action, Some(MessageAction::Download(_)))),
+            }
+        }
+    }
+
+    #[test]
     fn clicking_a_shared_message_opens_its_thread() {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
@@ -2029,6 +2298,7 @@ mod tests {
             channel_id: Some("C9".into()),
             thread_ts: Some("1.0".into()),
             channel_name: Some("reflection-vend".into()),
+            attachments: Vec::new(),
         }];
         let mut images = ImageCache::new(service, ctx.clone());
         let card_text = std::cell::Cell::new(egui::Rect::NOTHING);
@@ -2142,6 +2412,7 @@ mod tests {
             height: Some(200),
             preview_pending: false,
             video: false,
+            document: None,
         }];
         let mut images = ImageCache::new(service, ctx.clone());
         let image_rect = std::cell::Cell::new(egui::Rect::NOTHING);

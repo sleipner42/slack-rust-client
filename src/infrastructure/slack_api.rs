@@ -103,7 +103,12 @@ impl SlackHttpGateway {
     fn resolve_file_previews(&self, messages: &mut [Message]) {
         let ids: Vec<_> = messages
             .iter()
-            .flat_map(|message| &message.attachments)
+            .flat_map(|message| {
+                message
+                    .attachments
+                    .iter()
+                    .chain(message.shares.iter().flat_map(|share| &share.attachments))
+            })
             .filter(|attachment| attachment.preview_url.is_none())
             .filter_map(|attachment| attachment.file_id.clone())
             .collect::<HashSet<_>>()
@@ -126,10 +131,14 @@ impl SlackHttpGateway {
                 previews.extend(job.join().expect("file preview worker panicked"));
             }
         });
-        for attachment in messages
-            .iter_mut()
-            .flat_map(|message| &mut message.attachments)
-        {
+        for attachment in messages.iter_mut().flat_map(|message| {
+            message.attachments.iter_mut().chain(
+                message
+                    .shares
+                    .iter_mut()
+                    .flat_map(|share| &mut share.attachments),
+            )
+        }) {
             if attachment.preview_url.is_some() {
                 continue;
             }
@@ -139,6 +148,10 @@ impl SlackHttpGateway {
                 attachment.full_url = preview.full_url.clone().or(attachment.full_url.take());
                 attachment.width = preview.width.or(attachment.width);
                 attachment.height = preview.height.or(attachment.height);
+                if preview.document.is_some() {
+                    attachment.name.clone_from(&preview.name);
+                    attachment.document.clone_from(&preview.document);
+                }
             }
         }
     }

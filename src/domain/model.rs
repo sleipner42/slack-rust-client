@@ -85,6 +85,18 @@ pub struct Attachment {
     /// Plays in the system video player; `preview_url` is a still frame.
     #[serde(default)]
     pub video: bool,
+    /// What kind of file this is, such as "PDF", when it is neither an image
+    /// nor a video; `preview_url` is then a picture of its first page.
+    #[serde(default)]
+    pub document: Option<String>,
+}
+
+impl Attachment {
+    /// A PDF, which opens in the system's viewer. Other documents are only
+    /// downloaded, since opening them could run something.
+    pub fn is_pdf(&self) -> bool {
+        self.document.is_some() && self.name.to_lowercase().ends_with(".pdf")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -166,6 +178,7 @@ pub struct SharedMessage {
     /// Slack's own "Thread in #channel" style caption, used when the channel is unknown.
     pub footer: Option<String>,
     pub text: String,
+    pub attachments: Vec<Attachment>,
 }
 
 impl Message {

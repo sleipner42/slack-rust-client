@@ -179,6 +179,7 @@ mod tests {
             height: None,
             preview_pending: false,
             video: false,
+            document: None,
         });
         let mut outbox = Outbox::default();
         outbox.insert(request.clone(), message.clone());
