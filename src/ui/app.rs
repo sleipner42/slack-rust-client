@@ -236,6 +236,7 @@ enum UiEvent {
     HuddleJoined(String, Result<crate::domain::model::ChimeJoin, SlackError>),
     /// News from the call with this Slack call ID.
     CallUpdated(String, crate::infrastructure::huddle_call::CallUpdate),
+    AudioDevices(crate::infrastructure::huddle_call::AudioDevices),
 }
 
 impl eframe::App for ChatApp {
@@ -547,6 +548,7 @@ impl ChatApp {
             invite: None,
             joining: None,
         };
+        app.huddles.set_audio(app.settings.audio.clone());
         app.restore_drafts();
         app.load_workspace();
         app
@@ -581,7 +583,15 @@ impl ChatApp {
                     top: 8,
                     ..Default::default()
                 }))
-                .show(ui, |ui| crate::ui::huddles::call_bar(ui, call, &names))
+                .show(ui, |ui| {
+                    crate::ui::huddles::call_bar(
+                        ui,
+                        call,
+                        &names,
+                        self.huddles.audio(),
+                        self.huddles.devices.as_ref(),
+                    )
+                })
                 .inner;
             if let Some(action) = action {
                 self.call_action(action);
@@ -2225,6 +2235,7 @@ impl ChatApp {
                 .as_ref()
                 .map_or(self.settings.activity, Activity::query),
             search_sort: self.search.sort(),
+            audio: self.huddles.audio().clone(),
         };
         if current != self.settings {
             current.save();
@@ -2698,6 +2709,7 @@ impl ChatApp {
                 UiEvent::HuddleJoined(conversation_id, result) => {
                     self.huddle_joined(conversation_id, result)
                 }
+                UiEvent::AudioDevices(devices) => self.huddles.devices = Some(devices),
                 UiEvent::CallUpdated(call_id, update) => self.call_updated(&call_id, update),
             }
         }
@@ -3339,7 +3351,9 @@ impl ChatApp {
             return;
         }
         let (sender, ctx, call_id) = (self.sender.clone(), self.ctx.clone(), join.call_id.clone());
-        let call = crate::infrastructure::huddle_call::Call::start(join, false, move |update| {
+        let audio = self.huddles.audio().clone();
+        let start = crate::infrastructure::huddle_call::Call::start;
+        let call = start(join, false, audio, move |update| {
             let _ = sender.send(UiEvent::CallUpdated(call_id.clone(), update));
             ctx.request_repaint();
         });
@@ -3353,6 +3367,10 @@ impl ChatApp {
     ) {
         let error = match &update {
             crate::infrastructure::huddle_call::CallUpdate::Ended(error) => error.clone(),
+            crate::infrastructure::huddle_call::CallUpdate::AudioProblem(problem) => {
+                self.status = Some(problem.clone());
+                None
+            }
             _ => None,
         };
         if let Some(ended) = self.huddles.call_update(call_id, update) {
@@ -3366,6 +3384,10 @@ impl ChatApp {
     fn call_action(&mut self, action: crate::ui::huddles::CallAction) {
         match action {
             crate::ui::huddles::CallAction::ToggleMute => self.huddles.toggle_mute(),
+            crate::ui::huddles::CallAction::FindDevices => self.spawn(|_| {
+                UiEvent::AudioDevices(crate::infrastructure::huddle_call::audio_devices())
+            }),
+            crate::ui::huddles::CallAction::UseAudio(audio) => self.huddles.set_audio(audio),
             crate::ui::huddles::CallAction::Leave => {
                 if let Some(call) = self.huddles.leave() {
                     self.left_huddle(call);

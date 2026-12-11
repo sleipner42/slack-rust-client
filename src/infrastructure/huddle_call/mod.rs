@@ -30,6 +30,7 @@ use webrtc::peer_connection::{
 };
 
 use crate::domain::model::ChimeJoin;
+pub use audio::{AudioChoice, AudioDevice, AudioDevices, devices as audio_devices};
 use protocol::{FrameType, SignalFrame};
 use signaling::Incoming;
 
@@ -40,12 +41,15 @@ pub enum CallUpdate {
     Connected,
     /// Slack user IDs of those talking right now.
     Speaking(Vec<String>),
+    /// A chosen microphone or speaker did not work; the call goes on.
+    AudioProblem(String),
     /// The call is over; with what went wrong, if anything did.
     Ended(Option<String>),
 }
 
 enum Command {
     Mute(bool),
+    Audio(AudioChoice),
     Leave,
 }
 
@@ -60,6 +64,7 @@ impl Call {
     pub fn start(
         join: ChimeJoin,
         muted: bool,
+        audio: AudioChoice,
         on_update: impl Fn(CallUpdate) + Send + Sync + 'static,
     ) -> Self {
         let (commands, received) = unbounded_channel();
@@ -71,7 +76,9 @@ impl Call {
                     .enable_all()
                     .build()
                     .map_err(|error| error.to_string())
-                    .and_then(|runtime| runtime.block_on(run(join, muted, received, &on_update)));
+                    .and_then(|runtime| {
+                        runtime.block_on(run(join, muted, audio, received, &on_update))
+                    });
                 trace(&format!("ended: {result:?}"));
                 on_update(CallUpdate::Ended(result.err()));
             })
@@ -81,6 +88,11 @@ impl Call {
 
     pub fn set_muted(&self, muted: bool) {
         let _ = self.commands.send(Command::Mute(muted));
+    }
+
+    /// Change the microphone and speakers, also mid-call.
+    pub fn set_audio(&self, audio: AudioChoice) {
+        let _ = self.commands.send(Command::Audio(audio));
     }
 
     pub fn leave(&self) {
@@ -167,6 +179,7 @@ impl Signals {
 async fn run(
     join: ChimeJoin,
     muted: bool,
+    audio: AudioChoice,
     mut commands: UnboundedReceiver<Command>,
     on_update: &(dyn Fn(CallUpdate) + Send + Sync),
 ) -> Result<(), String> {
@@ -247,8 +260,9 @@ async fn run(
         .ok_or("The microphone track has no stream")?;
 
     let muted = Arc::new(AtomicBool::new(muted));
-    let (devices_stop, devices_stopped) = mpsc::channel::<()>();
-    let frames = open_devices(playback.clone(), devices_stopped)?;
+    let (devices, device_changes) = mpsc::channel();
+    let (problem_sender, mut problems) = unbounded_channel();
+    let frames = open_devices(audio, playback.clone(), device_changes, problem_sender)?;
     let handle = tokio::runtime::Handle::current();
     let sending = muted.clone();
     std::thread::Builder::new()
@@ -267,8 +281,16 @@ async fn run(
         .map_err(|error| error.to_string())?;
     on_update(CallUpdate::Connected);
 
-    let result = talk(&mut signals, &mut commands, &muted, &state, on_update).await;
-    drop(devices_stop);
+    let result = talk(
+        &mut signals,
+        &mut commands,
+        &muted,
+        (&devices, &mut problems),
+        &state,
+        on_update,
+    )
+    .await;
+    drop(devices);
     let _ = peer.close().await;
     result
 }
@@ -278,6 +300,7 @@ async fn talk(
     signals: &mut Signals,
     commands: &mut UnboundedReceiver<Command>,
     muted: &AtomicBool,
+    (devices, problems): (&mpsc::Sender<AudioChoice>, &mut UnboundedReceiver<String>),
     state: &Connection,
     on_update: &(dyn Fn(CallUpdate) + Send + Sync),
 ) -> Result<(), String> {
@@ -292,6 +315,9 @@ async fn talk(
                     let mut frame = SignalFrame::new(FrameType::AudioControl);
                     frame.audio_control = Some(protocol::AudioControlFrame { muted: Some(now) });
                     signals.send(frame);
+                }
+                Some(Command::Audio(choice)) => {
+                    let _ = devices.send(choice);
                 }
                 Some(Command::Leave) | None => {
                     trace("leaving");
@@ -318,6 +344,9 @@ async fn talk(
                     trace(&format!("talking: {speaking:?}"));
                     on_update(CallUpdate::Speaking(speaking));
                 }
+            }
+            Some(problem) = problems.recv() => {
+                on_update(CallUpdate::AudioProblem(problem));
             }
             _ = ping.tick() => {
                 ping_id = ping_id.wrapping_add(1);
@@ -531,22 +560,48 @@ fn opus_track() -> MediaStreamTrack {
     )
 }
 
-/// Start the devices on a thread that keeps them until `stop` is dropped.
+/// Start the devices on a thread that keeps them, switching to others on
+/// `changes`, until that is closed.
 fn open_devices(
+    choice: AudioChoice,
     playback: audio::Playback,
-    stop: mpsc::Receiver<()>,
+    changes: mpsc::Receiver<AudioChoice>,
+    problems: UnboundedSender<String>,
 ) -> Result<mpsc::Receiver<Vec<f32>>, String> {
     let (opened, result) = mpsc::channel();
     std::thread::Builder::new()
         .name(String::from("huddle-audio"))
-        .spawn(move || match audio::open(playback) {
-            Ok((devices, frames)) => {
-                let _ = opened.send(Ok(frames));
-                let _ = stop.recv();
-                drop(devices);
-            }
-            Err(error) => {
-                let _ = opened.send(Err(error));
+        .spawn(move || {
+            let (frames, received) = mpsc::sync_channel(50);
+            let mut devices = match audio::open(&choice, &playback, &frames) {
+                Ok((devices, problem)) => {
+                    let _ = opened.send(Ok(received));
+                    if let Some(problem) = problem {
+                        let _ = problems.send(problem);
+                    }
+                    Some(devices)
+                }
+                Err(error) => {
+                    let _ = opened.send(Err(error));
+                    return;
+                }
+            };
+            while let Ok(choice) = changes.recv() {
+                // Only the latest of several quick changes matters.
+                let choice = changes.try_iter().last().unwrap_or(choice);
+                // Closed first: some devices open only once.
+                drop(devices.take());
+                match audio::open(&choice, &playback, &frames) {
+                    Ok((opened, problem)) => {
+                        devices = Some(opened);
+                        if let Some(problem) = problem {
+                            let _ = problems.send(problem);
+                        }
+                    }
+                    Err(error) => {
+                        let _ = problems.send(error);
+                    }
+                }
             }
         })
         .map_err(|error| error.to_string())?;

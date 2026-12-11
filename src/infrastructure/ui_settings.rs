@@ -7,13 +7,15 @@ use serde::{Deserialize, Serialize};
 use crate::domain::activity::ActivityQuery;
 use crate::domain::message_search::SearchSort;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiSettings {
     /// The sidebar lists only conversations that need attention.
     pub unread_only: bool,
     pub activity: ActivityQuery,
     pub search_sort: SearchSort,
+    /// The microphone and speakers for huddles.
+    pub audio: crate::infrastructure::huddle_call::AudioChoice,
 }
 
 impl UiSettings {
@@ -65,6 +67,13 @@ mod tests {
                 unread_only: true,
             },
             search_sort: SearchSort::Relevant,
+            audio: crate::infrastructure::huddle_call::AudioChoice {
+                microphone: Some(crate::infrastructure::huddle_call::AudioDevice {
+                    id: "pulseaudio:headset".into(),
+                    name: "Headset".into(),
+                }),
+                speakers: None,
+            },
         };
         let json = serde_json::to_string(&settings).unwrap();
         assert_eq!(serde_json::from_str::<UiSettings>(&json).unwrap(), settings);

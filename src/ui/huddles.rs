@@ -9,7 +9,9 @@ use eframe::egui;
 use super::{images::ImageCache, theme};
 use crate::domain::model::{ChimeJoin, Huddle};
 use crate::infrastructure::calls::Ringtone;
-use crate::infrastructure::huddle_call::{Call, CallUpdate};
+use crate::infrastructure::huddle_call::{
+    AudioChoice, AudioDevice, AudioDevices, Call, CallUpdate,
+};
 
 /// A huddle with the names of the people in it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -51,9 +53,12 @@ pub struct ActiveCall {
     pub speaking: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CallAction {
     ToggleMute,
+    /// The audio menu opened: see which devices are connected now.
+    FindDevices,
+    UseAudio(AudioChoice),
     Leave,
 }
 
@@ -64,9 +69,25 @@ pub struct Huddles {
     ringing: Option<Ringing>,
     ringtone: Ringtone,
     call: Option<ActiveCall>,
+    audio: AudioChoice,
+    /// Devices to choose from, once looked up.
+    pub devices: Option<AudioDevices>,
 }
 
 impl Huddles {
+    /// The microphone and speakers calls use.
+    pub fn audio(&self) -> &AudioChoice {
+        &self.audio
+    }
+
+    /// Use other devices, from now on and in a call going on.
+    pub fn set_audio(&mut self, audio: AudioChoice) {
+        if let Some(call) = self.call.as_ref().and_then(|call| call.call.as_ref()) {
+            call.set_audio(audio.clone());
+        }
+        self.audio = audio;
+    }
+
     pub fn known(&self) -> &HashMap<String, LiveHuddle> {
         &self.known
     }
@@ -191,6 +212,7 @@ impl Huddles {
         match update {
             CallUpdate::Connected => call.connected = Some(Instant::now()),
             CallUpdate::Speaking(speaking) => call.speaking = speaking,
+            CallUpdate::AudioProblem(_) => {}
             CallUpdate::Ended(_) => return self.call.take(),
         }
         None
@@ -322,6 +344,8 @@ pub fn call_bar(
     ui: &mut egui::Ui,
     call: &ActiveCall,
     names: &HashMap<String, String>,
+    audio: &AudioChoice,
+    devices: Option<&AudioDevices>,
 ) -> Option<CallAction> {
     let mut action = None;
     egui::Frame::new()
@@ -377,6 +401,15 @@ pub fn call_bar(
                 {
                     action = Some(CallAction::ToggleMute);
                 }
+                let menu = ui.menu_button("Audio", |ui| audio_menu(ui, audio, devices));
+                if menu.response.clicked() {
+                    action = Some(CallAction::FindDevices);
+                }
+                if let Some(choice) = menu.inner.flatten() {
+                    action = Some(CallAction::UseAudio(choice));
+                }
+                menu.response
+                    .on_hover_text("Choose your microphone and speakers");
                 if ui
                     .add(
                         egui::Button::new(egui::RichText::new("Leave").color(egui::Color32::WHITE))
@@ -390,6 +423,80 @@ pub fn call_bar(
             });
         });
     action
+}
+
+/// The microphones and speakers to choose from; returns a new choice.
+fn audio_menu(
+    ui: &mut egui::Ui,
+    audio: &AudioChoice,
+    devices: Option<&AudioDevices>,
+) -> Option<AudioChoice> {
+    ui.set_min_width(220.0);
+    ui.set_max_width(360.0);
+    let none = AudioDevices::default();
+    let found = devices.unwrap_or(&none);
+    let mut choice = None;
+    if let Some(microphone) = device_choices(
+        ui,
+        "Microphone",
+        &found.microphones,
+        audio.microphone.as_ref(),
+        devices.is_some(),
+    ) {
+        choice = Some(AudioChoice {
+            microphone,
+            ..audio.clone()
+        });
+    }
+    ui.separator();
+    if let Some(speakers) = device_choices(
+        ui,
+        "Speakers",
+        &found.speakers,
+        audio.speakers.as_ref(),
+        devices.is_some(),
+    ) {
+        choice = Some(AudioChoice {
+            speakers,
+            ..audio.clone()
+        });
+    }
+    choice
+}
+
+/// One device list; the inner `None` is the system default.
+fn device_choices(
+    ui: &mut egui::Ui,
+    title: &str,
+    devices: &[AudioDevice],
+    chosen: Option<&AudioDevice>,
+    looked_up: bool,
+) -> Option<Option<AudioDevice>> {
+    let mut picked = None;
+    ui.label(egui::RichText::new(title).small().weak());
+    if ui
+        .selectable_label(chosen.is_none(), "System default")
+        .clicked()
+    {
+        picked = Some(None);
+    }
+    for device in devices {
+        let current = chosen.is_some_and(|chosen| chosen.id == device.id);
+        if ui.selectable_label(current, &device.name).clicked() {
+            picked = Some(Some(device.clone()));
+        }
+    }
+    if !looked_up {
+        ui.weak("Looking for devices…");
+    } else if let Some(chosen) =
+        chosen.filter(|chosen| !devices.iter().any(|device| device.id == chosen.id))
+    {
+        ui.add_enabled(
+            false,
+            egui::Button::selectable(true, format!("{} (not connected)", chosen.name)),
+        );
+    }
+    picked
 }
 
 fn call_status(call: &ActiveCall, names: &HashMap<String, String>) -> String {
@@ -569,6 +676,81 @@ mod tests {
         huddles.update(huddle(&[], true), "ME");
         assert!(huddles.ringing().is_none());
         assert!(huddles.live("D1").is_none());
+    }
+
+    #[test]
+    fn the_audio_menu_lists_devices_and_picks_one() {
+        let device = |id: &str| AudioDevice {
+            id: id.into(),
+            name: format!("{id} device"),
+        };
+        let devices = AudioDevices {
+            microphones: vec![device("mic")],
+            speakers: vec![device("speaker")],
+        };
+        let audio = AudioChoice {
+            microphone: Some(device("headset")),
+            speakers: None,
+        };
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let frame = |events: Vec<egui::Event>| {
+            let mut choice = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400.0, 400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| choice = audio_menu(ui, &audio, Some(&devices)),
+            );
+            output.textures_delta.clear();
+            let texts: Vec<(String, egui::Pos2)> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) => Some((
+                        text.galley.text().to_owned(),
+                        text.visual_bounding_rect().center(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            (choice, texts)
+        };
+        frame(vec![]);
+        let (_, texts) = frame(vec![]);
+        assert!(
+            texts
+                .iter()
+                .any(|(text, _)| text == "headset device (not connected)"),
+            "{texts:?}"
+        );
+        let at = texts
+            .iter()
+            .find(|(text, _)| text == "speaker device")
+            .unwrap()
+            .1;
+        let click = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(at)]);
+        frame(vec![click(true)]);
+        let (choice, _) = frame(vec![click(false)]);
+        assert_eq!(
+            choice,
+            Some(AudioChoice {
+                microphone: Some(device("headset")),
+                speakers: Some(device("speaker")),
+            }),
+            "the other device stays as it was"
+        );
     }
 
     #[test]
