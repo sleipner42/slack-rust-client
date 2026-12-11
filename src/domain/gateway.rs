@@ -134,8 +134,16 @@ pub trait SlackGateway: Send + Sync {
         _existing: Option<&RemoteDraft>,
         _conversation_id: &str,
         _thread_ts: Option<&str>,
-        _text: &str,
+        _content: &super::model::DraftContent,
     ) -> Result<RemoteDraft, SlackError> {
+        Err(SlackError("Drafts do not sync for this workspace.".into()))
+    }
+    /// Upload a file for a draft, without posting it anywhere: its ID.
+    fn store_draft_file(&self, _file: &super::uploads::UploadFile) -> Result<String, SlackError> {
+        Err(SlackError("Drafts do not sync for this workspace.".into()))
+    }
+    /// Fetch a file attached to a draft elsewhere.
+    fn draft_file(&self, _id: &str) -> Result<super::uploads::UploadFile, SlackError> {
         Err(SlackError("Drafts do not sync for this workspace.".into()))
     }
     fn delete_draft(&self, _id: &str) -> Result<(), SlackError> {

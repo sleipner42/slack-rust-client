@@ -1,5 +1,6 @@
 use std::io::{Cursor, Read};
 use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
@@ -7,14 +8,69 @@ use crate::domain::model::SlackError;
 use crate::domain::uploads::{MAX_BATCH_BYTES, MAX_FILES, UploadFile};
 use crate::infrastructure::clipboard::ClipboardAttachment;
 
-struct PreparedFile {
+/// A file ready to send, with its thumbnail.
+pub struct PreparedFile {
     file: UploadFile,
     thumbnail: Option<egui::ColorImage>,
 }
 
+impl PreparedFile {
+    /// Decodes the thumbnail, so not on the UI thread.
+    pub fn new(file: UploadFile) -> Self {
+        Self {
+            thumbnail: thumbnail(&file.bytes),
+            file,
+        }
+    }
+}
+
+/// How a file relates to the copy in Slack's draft.
+#[derive(PartialEq)]
+enum Sync {
+    /// Added here, not in Slack yet.
+    New,
+    Uploading,
+    /// In Slack, but not seen in its draft yet.
+    Uploaded(String),
+    /// In Slack's draft: removing it there removes it here.
+    InDraft(String),
+    /// Slack would not take it; it is only here.
+    LocalOnly,
+}
+
+enum Content {
+    Ready {
+        file: UploadFile,
+        texture: Option<egui::TextureHandle>,
+    },
+    /// Attached elsewhere and not fetched yet.
+    Elsewhere,
+    Fetching,
+    Failed(String),
+}
+
 struct DraftFile {
-    file: UploadFile,
-    texture: Option<egui::TextureHandle>,
+    /// Finds the file again when work on it finishes.
+    key: uuid::Uuid,
+    added: Instant,
+    sync: Sync,
+    content: Content,
+}
+
+impl DraftFile {
+    fn id(&self) -> Option<&str> {
+        match &self.sync {
+            Sync::Uploaded(id) | Sync::InDraft(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn file(&self) -> Option<&UploadFile> {
+        match &self.content {
+            Content::Ready { file, .. } => Some(file),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -28,8 +84,106 @@ impl Attachments {
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
+
     pub fn is_preparing(&self) -> bool {
         self.preparing.is_some()
+    }
+
+    /// Whether everything attached can be sent now.
+    pub fn is_ready(&self) -> bool {
+        !self.is_preparing() && self.files.iter().all(|file| file.file().is_some())
+    }
+
+    /// Slack's IDs of the files that belong in its draft.
+    pub fn file_ids(&self) -> Vec<String> {
+        self.files
+            .iter()
+            .filter_map(|file| file.id().map(str::to_owned))
+            .collect()
+    }
+
+    /// Match the files of Slack's draft. Files it never had stay.
+    pub fn set_file_ids(&mut self, ids: &[String]) {
+        self.files
+            .retain(|file| !matches!(&file.sync, Sync::InDraft(id) if !ids.contains(id)));
+        for id in ids {
+            match self.files.iter_mut().find(|file| file.id() == Some(id)) {
+                Some(file) => file.sync = Sync::InDraft(id.clone()),
+                None => self.files.push(DraftFile {
+                    key: uuid::Uuid::new_v4(),
+                    added: Instant::now(),
+                    sync: Sync::InDraft(id.clone()),
+                    content: Content::Elsewhere,
+                }),
+            }
+        }
+    }
+
+    /// Slack saved a draft with the files `sent`, and has the files `kept`.
+    /// One it dropped stays here, but no longer syncs.
+    pub fn saved(&mut self, sent: &[String], kept: &[String]) {
+        for file in &mut self.files {
+            let Some(id) = file.id().filter(|id| sent.iter().any(|sent| sent == id)) else {
+                continue;
+            };
+            file.sync = if kept.iter().any(|kept| kept == id) {
+                Sync::InDraft(id.to_owned())
+            } else if matches!(file.sync, Sync::InDraft(_)) {
+                continue;
+            } else {
+                Sync::LocalOnly
+            };
+        }
+    }
+
+    /// Files to upload for Slack's draft, once they have been here a moment:
+    /// one sent right away needs no copy.
+    pub fn claim_uploads(&mut self) -> Vec<(uuid::Uuid, UploadFile)> {
+        let mut found = Vec::new();
+        for file in &mut self.files {
+            if file.sync == Sync::New
+                && file.added.elapsed() >= UPLOAD_DELAY
+                && let Content::Ready { file: upload, .. } = &file.content
+            {
+                found.push((file.key, upload.clone()));
+                file.sync = Sync::Uploading;
+            }
+        }
+        found
+    }
+
+    pub fn uploaded(&mut self, key: uuid::Uuid, id: Option<String>) {
+        if let Some(file) = self.files.iter_mut().find(|file| file.key == key) {
+            file.sync = id.map_or(Sync::LocalOnly, Sync::Uploaded);
+        }
+    }
+
+    /// Files attached elsewhere to fetch, as keys and Slack IDs.
+    pub fn claim_fetches(&mut self) -> Vec<(uuid::Uuid, String)> {
+        let mut found = Vec::new();
+        for file in &mut self.files {
+            if matches!(file.content, Content::Elsewhere)
+                && let Some(id) = file.id().map(str::to_owned)
+            {
+                found.push((file.key, id));
+                file.content = Content::Fetching;
+            }
+        }
+        found
+    }
+
+    pub fn fetched(
+        &mut self,
+        key: uuid::Uuid,
+        result: Result<PreparedFile, SlackError>,
+        ctx: &egui::Context,
+    ) {
+        if let Some(file) = self.files.iter_mut().find(|file| file.key == key) {
+            file.content = match result {
+                Ok(prepared) => ready(prepared, ctx),
+                Err(error) => Content::Failed(error.to_string()),
+            };
+        }
     }
 
     pub fn paste(&mut self, content: ClipboardAttachment, ctx: &egui::Context) {
@@ -38,7 +192,11 @@ impl Attachments {
             return;
         }
         let count = self.files.len();
-        let bytes = self.files.iter().map(|file| file.file.bytes.len()).sum();
+        let bytes = self
+            .files
+            .iter()
+            .filter_map(|file| file.file().map(|file| file.bytes.len()))
+            .sum();
         let (sender, receiver) = channel();
         self.preparing = Some(receiver);
         self.error = None;
@@ -54,7 +212,10 @@ impl Attachments {
         self.error = None;
         std::mem::take(&mut self.files)
             .into_iter()
-            .map(|file| file.file)
+            .filter_map(|file| match file.content {
+                Content::Ready { file, .. } => Some(file),
+                _ => None,
+            })
             .collect()
     }
 
@@ -74,14 +235,10 @@ impl Attachments {
             Ok(files) => self
                 .files
                 .extend(files.into_iter().map(|prepared| DraftFile {
-                    texture: prepared.thumbnail.map(|image| {
-                        ctx.load_texture(
-                            format!("draft-{}", uuid::Uuid::new_v4()),
-                            image,
-                            egui::TextureOptions::LINEAR,
-                        )
-                    }),
-                    file: prepared.file,
+                    key: uuid::Uuid::new_v4(),
+                    added: Instant::now(),
+                    sync: Sync::New,
+                    content: ready(prepared, ctx),
                 })),
             Err(error) => self.error = Some(error.to_string()),
         }
@@ -98,9 +255,13 @@ impl Attachments {
             .id_salt("draft-attachments")
             .max_height(168.0)
             .show(ui, |ui| {
-                for (index, file) in self.files.iter().enumerate() {
+                for (index, file) in self.files.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
-                        if let Some(texture) = &file.texture {
+                        if let Content::Ready {
+                            texture: Some(texture),
+                            ..
+                        } = &file.content
+                        {
                             ui.add(
                                 egui::Image::new(texture).fit_to_exact_size(egui::vec2(40.0, 40.0)),
                             );
@@ -118,15 +279,25 @@ impl Attachments {
                             {
                                 remove = Some(index);
                             }
-                            ui.label(
-                                egui::RichText::new(file_size(file.file.bytes.len()))
-                                    .small()
-                                    .weak(),
-                            );
+                            let (name, detail) = match &file.content {
+                                Content::Ready { file, .. } => {
+                                    (file.name.clone(), file_size(file.bytes.len()))
+                                }
+                                Content::Failed(error) => {
+                                    (format!("Could not load from Slack: {error}"), String::new())
+                                }
+                                _ => ("Loading from Slack…".into(), String::new()),
+                            };
+                            if matches!(file.content, Content::Failed(_))
+                                && ui.small_button("Retry").clicked()
+                            {
+                                file.content = Content::Elsewhere;
+                            }
+                            ui.label(egui::RichText::new(detail).small().weak());
                             ui.with_layout(
                                 egui::Layout::left_to_right(egui::Align::Center),
                                 |ui| {
-                                    ui.add(egui::Label::new(&file.file.name).truncate());
+                                    ui.add(egui::Label::new(name).truncate());
                                 },
                             );
                         });
@@ -154,6 +325,21 @@ impl Attachments {
         }
     }
 }
+
+fn ready(prepared: PreparedFile, ctx: &egui::Context) -> Content {
+    Content::Ready {
+        texture: prepared.thumbnail.map(|image| {
+            ctx.load_texture(
+                format!("draft-{}", uuid::Uuid::new_v4()),
+                image,
+                egui::TextureOptions::LINEAR,
+            )
+        }),
+        file: prepared.file,
+    }
+}
+
+const UPLOAD_DELAY: Duration = Duration::from_secs(3);
 
 fn prepare(
     content: ClipboardAttachment,
@@ -253,20 +439,20 @@ fn decode(data: &[u8]) -> Option<image::DynamicImage> {
 }
 
 fn prepared_file(name: String, data: Vec<u8>) -> PreparedFile {
-    let thumbnail = decode(&data).map(|image| {
+    PreparedFile::new(UploadFile {
+        name,
+        bytes: data.into(),
+    })
+}
+
+fn thumbnail(data: &[u8]) -> Option<egui::ColorImage> {
+    decode(data).map(|image| {
         let rgba = image.thumbnail(160, 160).into_rgba8();
         egui::ColorImage::from_rgba_unmultiplied(
             [rgba.width() as usize, rgba.height() as usize],
             &rgba,
         )
-    });
-    PreparedFile {
-        file: UploadFile {
-            name,
-            bytes: data.into(),
-        },
-        thumbnail,
-    }
+    })
 }
 
 fn file_size(bytes: usize) -> String {
@@ -350,6 +536,58 @@ mod tests {
     }
 
     #[test]
+    fn slack_never_takes_away_a_file_it_did_not_have() {
+        let ctx = egui::Context::default();
+        let file = |name: &str| {
+            PreparedFile::new(UploadFile {
+                name: name.into(),
+                bytes: Vec::from(b"notes").into(),
+            })
+        };
+        let mut attachments = Attachments::default();
+        for (name, sync) in [
+            ("new", Sync::New),
+            ("uploaded", Sync::Uploaded("F1".into())),
+            ("dropped", Sync::Uploaded("F2".into())),
+        ] {
+            attachments.files.push(DraftFile {
+                key: uuid::Uuid::new_v4(),
+                added: Instant::now(),
+                sync,
+                content: ready(file(name), &ctx),
+            });
+        }
+        // Text from another device, before the files reached Slack's draft.
+        attachments.set_file_ids(&[]);
+        assert_eq!(attachments.files.len(), 3);
+        attachments.saved(&["F1".into(), "F2".into()], &["F1".into()]);
+        assert_eq!(
+            attachments.file_ids(),
+            ["F1"],
+            "a dropped file stops syncing"
+        );
+        assert_eq!(attachments.files.len(), 3, "but stays");
+
+        // One added on the phone loads before the message can be sent.
+        attachments.set_file_ids(&["F1".into(), "F9".into()]);
+        assert!(!attachments.is_ready());
+        let wanted = attachments.claim_fetches();
+        assert_eq!(wanted[0].1, "F9");
+        assert!(attachments.claim_fetches().is_empty(), "fetched once");
+        attachments.fetched(wanted[0].0, Ok(file("phone")), &ctx);
+        assert!(attachments.is_ready());
+
+        // Sent or removed there: only what Slack had goes.
+        attachments.set_file_ids(&[]);
+        let names: Vec<_> = attachments
+            .take()
+            .into_iter()
+            .map(|file| file.name)
+            .collect();
+        assert_eq!(names, ["new", "dropped"]);
+    }
+
+    #[test]
     fn attachment_only_drafts_submit_and_keep_composer_focus() {
         use super::super::composer::{ComposeTarget, Draft, composer};
         let ctx = egui::Context::default();
@@ -359,11 +597,16 @@ mod tests {
         };
         let mut draft = Draft::default();
         draft.attachments.files.push(DraftFile {
-            file: UploadFile {
-                name: "notes.txt".into(),
-                bytes: Vec::from(b"notes").into(),
+            key: uuid::Uuid::new_v4(),
+            added: Instant::now(),
+            sync: Sync::New,
+            content: Content::Ready {
+                file: UploadFile {
+                    name: "notes.txt".into(),
+                    bytes: Vec::from(b"notes").into(),
+                },
+                texture: None,
             },
-            texture: None,
         });
         ctx.memory_mut(|memory| memory.request_focus(target.editor_id()));
         let mut submitted = false;

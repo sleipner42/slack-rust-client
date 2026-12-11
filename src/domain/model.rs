@@ -151,6 +151,38 @@ impl Huddle {
     }
 }
 
+/// What an unsent message holds, for comparing Slack's and the composer's.
+#[derive(Clone, Debug, Default, PartialEq, PartialOrd, Eq, Ord)]
+pub struct DraftContent {
+    /// Composer markup.
+    pub text: String,
+    /// Slack's IDs of attached files, sorted.
+    pub file_ids: Vec<String>,
+}
+
+impl DraftContent {
+    pub fn new(text: String, mut file_ids: Vec<String>) -> Self {
+        file_ids.sort();
+        Self { text, file_ids }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.file_ids.is_empty()
+    }
+}
+
+impl From<&str> for DraftContent {
+    fn from(text: &str) -> Self {
+        Self::new(text.into(), Vec::new())
+    }
+}
+
+impl RemoteDraft {
+    pub fn content(&self) -> DraftContent {
+        DraftContent::new(self.text.clone(), self.file_ids.clone())
+    }
+}
+
 /// An unsent message saved in Slack, so it follows the user between devices.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RemoteDraft {
@@ -159,7 +191,7 @@ pub struct RemoteDraft {
     pub thread_ts: Option<String>,
     /// Composer markup.
     pub text: String,
-    /// Files attached in another Slack client; kept when the text changes.
+    /// Files attached to it.
     pub file_ids: Vec<String>,
     /// Slack's last change, in Unix seconds.
     pub updated: f64,

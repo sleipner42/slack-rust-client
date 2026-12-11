@@ -719,16 +719,16 @@ impl SlackGateway for SlackHttpGateway {
         existing: Option<&RemoteDraft>,
         conversation_id: &str,
         thread_ts: Option<&str>,
-        text: &str,
+        content: &crate::domain::model::DraftContent,
     ) -> Result<RemoteDraft, SlackError> {
         let destinations = match thread_ts {
             Some(ts) => serde_json::json!([{"channel_id": conversation_id, "thread_ts": ts}]),
             None => serde_json::json!([{"channel_id": conversation_id}]),
         }
         .to_string();
-        let blocks = crate::infrastructure::draft_blocks::draft_blocks(text).to_string();
-        let update = |draft: &RemoteDraft| {
-            let file_ids = serde_json::json!(draft.file_ids).to_string();
+        let blocks = crate::infrastructure::draft_blocks::draft_blocks(&content.text).to_string();
+        let update = |draft: &RemoteDraft, file_ids: &[String]| {
+            let file_ids = serde_json::json!(file_ids).to_string();
             self.call(
                 "drafts.update",
                 &[
@@ -743,19 +743,20 @@ impl SlackGateway for SlackHttpGateway {
             )
         };
         let create = || {
+            let file_ids = serde_json::json!(content.file_ids).to_string();
             self.call(
                 "drafts.create",
                 &[
                     ("blocks", &blocks),
                     ("client_msg_id", &uuid::Uuid::new_v4().to_string()),
                     ("destinations", &destinations),
-                    ("file_ids", "[]"),
+                    ("file_ids", &file_ids),
                     ("is_from_composer", "false"),
                 ],
             )
         };
         let body = match existing {
-            Some(draft) => match update(draft) {
+            Some(draft) => match update(draft, &content.file_ids) {
                 Err(error) if error.0.ends_with("draft_not_found") => create(),
                 result => result,
             },
@@ -770,12 +771,44 @@ impl SlackGateway for SlackHttpGateway {
                                 && draft.thread_ts.as_deref() == thread_ts
                         })
                         .ok_or(error)?;
-                    update(&current)
+                    // Keep the files it has, which the composer has not seen.
+                    let mut file_ids = current.file_ids.clone();
+                    file_ids.extend(content.file_ids.iter().cloned());
+                    file_ids.sort();
+                    file_ids.dedup();
+                    update(&current, &file_ids)
                 }
                 result => result,
             },
         }?;
         parse_draft(&body["draft"]).ok_or_else(|| SlackError("Slack returned no draft.".into()))
+    }
+
+    fn store_draft_file(
+        &self,
+        file: &crate::domain::uploads::UploadFile,
+    ) -> Result<String, SlackError> {
+        let id = self.upload_file(file)?;
+        // Without a channel the file stays private to the user.
+        let files = serde_json::json!([{"id": id, "title": file.name}]).to_string();
+        self.call("files.completeUploadExternal", &[("files", &files)])?;
+        Ok(id)
+    }
+
+    fn draft_file(&self, id: &str) -> Result<crate::domain::uploads::UploadFile, SlackError> {
+        let body = self.call("files.info", &[("file", id)])?;
+        let file = &body["file"];
+        if file["size"].as_u64().unwrap_or(0) > crate::domain::uploads::MAX_BATCH_BYTES as u64 {
+            return Err(SlackError("The file is larger than 100 MB.".into()));
+        }
+        let url = file["url_private_download"]
+            .as_str()
+            .or(file["url_private"].as_str())
+            .ok_or_else(|| SlackError("Slack returned no link to the file.".into()))?;
+        Ok(crate::domain::uploads::UploadFile {
+            name: file["name"].as_str().unwrap_or("file").to_owned(),
+            bytes: self.download(url)?.into(),
+        })
     }
 
     fn delete_draft(&self, id: &str) -> Result<(), SlackError> {

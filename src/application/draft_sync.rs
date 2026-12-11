@@ -4,19 +4,19 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::domain::model::RemoteDraft;
+use crate::domain::model::{DraftContent, RemoteDraft};
 
 /// A conversation, or a thread in it.
 pub type Key = (String, Option<String>);
-/// Composer text per conversation or thread.
-pub type Drafts = BTreeMap<Key, String>;
+/// Composer content per conversation or thread.
+pub type Drafts = BTreeMap<Key, DraftContent>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Push {
     Save {
         key: Key,
         existing: Option<RemoteDraft>,
-        text: String,
+        content: DraftContent,
     },
     Delete {
         key: Key,
@@ -29,23 +29,23 @@ pub struct DraftSync {
     /// Slack's drafts, once listed.
     remote: HashMap<Key, RemoteDraft>,
     /// The text Slack and the composer last agreed on.
-    synced: HashMap<Key, String>,
+    synced: HashMap<Key, DraftContent>,
     /// The composer text last seen, and when it last changed (Unix seconds).
-    seen: HashMap<Key, (String, f64)>,
+    seen: HashMap<Key, (DraftContent, f64)>,
     in_flight: HashSet<Key>,
     retry_after: HashMap<Key, f64>,
     loaded: bool,
 }
 
 impl DraftSync {
-    pub fn new(synced: HashMap<Key, String>) -> Self {
+    pub fn new(synced: HashMap<Key, DraftContent>) -> Self {
         Self {
             synced,
             ..Self::default()
         }
     }
 
-    pub fn synced(&self) -> &HashMap<Key, String> {
+    pub fn synced(&self) -> &HashMap<Key, DraftContent> {
         &self.synced
     }
 
@@ -55,7 +55,7 @@ impl DraftSync {
 
     /// Merge Slack's drafts with the composer's. Returns composer texts to
     /// set, an empty text to clear one.
-    pub fn load(&mut self, remote: Vec<RemoteDraft>, local: &Drafts) -> Vec<(Key, String)> {
+    pub fn load(&mut self, remote: Vec<RemoteDraft>, local: &Drafts) -> Vec<(Key, DraftContent)> {
         self.loaded = true;
         self.remote = remote
             .into_iter()
@@ -70,12 +70,12 @@ impl DraftSync {
             .collect();
         let mut apply = Vec::new();
         for key in keys {
-            let mine = local.get(&key).map_or("", String::as_str);
+            let mine = local.get(&key).cloned().unwrap_or_default();
             let agreed = self.synced.get(&key).cloned();
-            match self.remote.get(&key).map(|draft| draft.text.clone()) {
+            match self.remote.get(&key).map(RemoteDraft::content) {
                 Some(theirs) => {
-                    let local_changed = agreed.as_deref().unwrap_or("") != mine;
-                    let remote_changed = agreed.as_deref() != Some(theirs.as_str());
+                    let local_changed = agreed.clone().unwrap_or_default() != mine;
+                    let remote_changed = agreed.as_ref() != Some(&theirs);
                     if mine == theirs || !local_changed || remote_changed {
                         if mine != theirs {
                             apply.push((key.clone(), theirs.clone()));
@@ -85,9 +85,9 @@ impl DraftSync {
                     // Otherwise only the composer changed; `due` sends it.
                 }
                 None => {
-                    if !mine.trim().is_empty() && agreed.as_deref() == Some(mine) {
+                    if !mine.is_empty() && agreed.as_ref() == Some(&mine) {
                         // Sent or discarded elsewhere since it last synced.
-                        apply.push((key.clone(), String::new()));
+                        apply.push((key.clone(), DraftContent::default()));
                     }
                     self.synced.remove(&key);
                 }
@@ -120,8 +120,8 @@ impl DraftSync {
             .collect();
         let mut pushes = Vec::new();
         for key in keys {
-            let mine = local.get(&key).map_or("", String::as_str);
-            let agreed = self.synced.get(&key).map_or("", String::as_str);
+            let mine = local.get(&key).cloned().unwrap_or_default();
+            let agreed = self.synced.get(&key).cloned().unwrap_or_default();
             let changed_at = self.seen.get(&key).map_or(0.0, |(_, at)| *at);
             if mine == agreed
                 || self.in_flight.contains(&key)
@@ -130,7 +130,7 @@ impl DraftSync {
             {
                 continue;
             }
-            if mine.trim().is_empty() {
+            if mine.is_empty() {
                 match self.remote.get(&key) {
                     Some(draft) => pushes.push(Push::Delete {
                         key: key.clone(),
@@ -145,7 +145,7 @@ impl DraftSync {
                 pushes.push(Push::Save {
                     key: key.clone(),
                     existing: self.remote.get(&key).cloned(),
-                    text: mine.to_owned(),
+                    content: mine,
                 });
             }
             self.in_flight.insert(key);
@@ -157,7 +157,7 @@ impl DraftSync {
     pub fn pushed(
         &mut self,
         key: &Key,
-        text: &str,
+        content: &DraftContent,
         result: Result<Option<RemoteDraft>, ()>,
         now: f64,
     ) {
@@ -165,7 +165,7 @@ impl DraftSync {
         match result {
             Ok(Some(draft)) => {
                 self.remote.insert(key.clone(), draft);
-                self.synced.insert(key.clone(), text.to_owned());
+                self.synced.insert(key.clone(), content.clone());
                 self.retry_after.remove(key);
             }
             Ok(None) => {
@@ -181,23 +181,27 @@ impl DraftSync {
 
     /// A draft saved in Slack, possibly by another device. Returns the text
     /// to put in the composer, unless the composer has its own unsent change.
-    pub fn remote_saved(&mut self, draft: RemoteDraft, local: &str) -> Option<String> {
+    pub fn remote_saved(
+        &mut self,
+        draft: RemoteDraft,
+        local: &DraftContent,
+    ) -> Option<DraftContent> {
         let key = key_of(&draft);
         if let Some(known) = self.remote.get(&key)
             && known.updated > draft.updated
         {
             return None;
         }
-        let text = draft.text.clone();
+        let text = draft.content();
         self.remote.insert(key.clone(), draft);
         if self.in_flight.contains(&key) {
             return None;
         }
-        let agreed = self.synced.get(&key).map_or("", String::as_str);
-        if local == text {
+        let agreed = self.synced.get(&key).cloned().unwrap_or_default();
+        if *local == text {
             self.synced.insert(key, text);
             None
-        } else if local == agreed {
+        } else if *local == agreed {
             self.synced.insert(key, text.clone());
             Some(text)
         } else {
@@ -217,9 +221,9 @@ impl DraftSync {
         if self.in_flight.contains(&key) {
             return None;
         }
-        let mine = local.get(&key).map_or("", String::as_str);
+        let mine = local.get(&key).cloned().unwrap_or_default();
         let agreed = self.synced.remove(&key);
-        (agreed.as_deref() == Some(mine) && !mine.is_empty()).then_some(key)
+        (agreed.as_ref() == Some(&mine) && !mine.is_empty()).then_some(key)
     }
 }
 
@@ -253,16 +257,16 @@ mod tests {
     fn drafts(entries: &[(&str, &str)]) -> Drafts {
         entries
             .iter()
-            .map(|(conversation, text)| (key(conversation), text.to_string()))
+            .map(|(conversation, text)| (key(conversation), DraftContent::from(*text)))
             .collect()
     }
 
     #[test]
     fn loading_merges_by_which_side_changed_since_the_last_sync() {
         let mut sync = DraftSync::new(HashMap::from([
-            (key("EDITED_HERE"), "old".to_string()),
-            (key("EDITED_THERE"), "old".to_string()),
-            (key("SENT_ELSEWHERE"), "gone".to_string()),
+            (key("EDITED_HERE"), "old".into()),
+            (key("EDITED_THERE"), "old".into()),
+            (key("SENT_ELSEWHERE"), "gone".into()),
         ]));
         let local = drafts(&[
             ("EDITED_HERE", "mine"),
@@ -282,9 +286,9 @@ mod tests {
         assert_eq!(
             apply,
             vec![
-                (key("EDITED_THERE"), "theirs".to_string()),
-                (key("NEW_THERE"), "from phone".to_string()),
-                (key("SENT_ELSEWHERE"), String::new()),
+                (key("EDITED_THERE"), "theirs".into()),
+                (key("NEW_THERE"), "from phone".into()),
+                (key("SENT_ELSEWHERE"), DraftContent::default()),
             ]
         );
         let mut local = local;
@@ -299,12 +303,12 @@ mod tests {
                 Push::Save {
                     key: key("EDITED_HERE"),
                     existing: Some(remote("EDITED_HERE", "D1", "old", 1.0)),
-                    text: "mine".into(),
+                    content: "mine".into(),
                 },
                 Push::Save {
                     key: key("NEW_HERE"),
                     existing: None,
-                    text: "fresh".into(),
+                    content: "fresh".into(),
                 },
             ]
         );
@@ -322,14 +326,14 @@ mod tests {
         assert!(sync.due(&typed, 13.0).is_empty(), "one push at a time");
         sync.pushed(
             &key("C1"),
-            "hel",
+            &"hel".into(),
             Ok(Some(remote("C1", "D1", "hel", 12.0))),
             12.5,
         );
         assert!(sync.due(&typed, 14.0).is_empty(), "in step");
         // Echo of our own save changes nothing.
         assert_eq!(
-            sync.remote_saved(remote("C1", "D1", "hel", 12.0), "hel"),
+            sync.remote_saved(remote("C1", "D1", "hel", 12.0), &"hel".into()),
             None
         );
 
@@ -342,7 +346,7 @@ mod tests {
                 id: "D1".into()
             }]
         );
-        sync.pushed(&key("C1"), "", Ok(None), 22.5);
+        sync.pushed(&key("C1"), &"".into(), Ok(None), 22.5);
         assert!(sync.due(&sent, 30.0).is_empty());
     }
 
@@ -352,16 +356,19 @@ mod tests {
         let local = drafts(&[("C1", "hi")]);
         sync.load(vec![remote("C1", "D1", "hi", 1.0)], &local);
         assert_eq!(
-            sync.remote_saved(remote("C1", "D1", "hi there", 2.0), "hi"),
+            sync.remote_saved(remote("C1", "D1", "hi there", 2.0), &"hi".into()),
             Some("hi there".into())
         );
         assert_eq!(
-            sync.remote_saved(remote("C1", "D1", "stale", 1.5), "hi there"),
+            sync.remote_saved(remote("C1", "D1", "stale", 1.5), &"hi there".into()),
             None,
             "older events are ignored"
         );
         assert_eq!(
-            sync.remote_saved(remote("C1", "D1", "from phone", 3.0), "hi there, typing"),
+            sync.remote_saved(
+                remote("C1", "D1", "from phone", 3.0),
+                &"hi there, typing".into()
+            ),
             None,
             "the unsent local change wins"
         );
@@ -377,8 +384,36 @@ mod tests {
         sync.load(Vec::new(), &Drafts::new());
         let typed = drafts(&[("C1", "hello")]);
         assert_eq!(sync.due(&typed, 10.0).len(), 1);
-        sync.pushed(&key("C1"), "hello", Err(()), 10.0);
+        sync.pushed(&key("C1"), &"hello".into(), Err(()), 10.0);
         assert!(sync.due(&typed, 20.0).is_empty());
         assert_eq!(sync.due(&typed, 41.0).len(), 1);
+    }
+
+    #[test]
+    fn files_travel_with_drafts_even_without_text() {
+        let content = |files: &[&str]| {
+            DraftContent::new("".into(), files.iter().map(|id| id.to_string()).collect())
+        };
+        let mut sync = DraftSync::default();
+        sync.load(Vec::new(), &Drafts::new());
+        let local = Drafts::from([(key("C1"), content(&["F1"]))]);
+        assert_eq!(
+            sync.due(&local, 10.0),
+            vec![Push::Save {
+                key: key("C1"),
+                existing: None,
+                content: content(&["F1"]),
+            }]
+        );
+        let mut saved = remote("C1", "D1", "", 1.0);
+        saved.file_ids = vec!["F1".into()];
+        sync.pushed(&key("C1"), &content(&["F1"]), Ok(Some(saved.clone())), 10.0);
+        // Another one added on the phone.
+        saved.updated = 2.0;
+        saved.file_ids = vec!["F2".into(), "F1".into()];
+        assert_eq!(
+            sync.remote_saved(saved, &content(&["F1"])),
+            Some(content(&["F1", "F2"]))
+        );
     }
 }

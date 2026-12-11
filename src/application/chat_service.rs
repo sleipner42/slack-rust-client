@@ -509,6 +509,19 @@ impl ChatService {
         self.gateway.drafts()
     }
 
+    /// Upload a file for a draft, without posting it: its ID.
+    pub fn store_draft_file(
+        &self,
+        file: &crate::domain::uploads::UploadFile,
+    ) -> Result<String, SlackError> {
+        self.gateway.store_draft_file(file)
+    }
+
+    /// Fetch a file attached to a draft elsewhere.
+    pub fn draft_file(&self, id: &str) -> Result<crate::domain::uploads::UploadFile, SlackError> {
+        self.gateway.draft_file(id)
+    }
+
     /// Send a composer change to Slack: the saved draft, or `None` once deleted.
     pub fn push_draft(
         &self,
@@ -518,14 +531,14 @@ impl ChatService {
             super::draft_sync::Push::Save {
                 key: (conversation_id, thread_ts),
                 existing,
-                text,
+                content,
             } => self
                 .gateway
                 .save_draft(
                     existing.as_ref(),
                     conversation_id,
                     thread_ts.as_deref(),
-                    text,
+                    content,
                 )
                 .map(Some),
             super::draft_sync::Push::Delete { id, .. } => {

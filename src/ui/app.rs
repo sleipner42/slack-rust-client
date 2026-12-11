@@ -223,6 +223,15 @@ enum UiEvent {
         crate::application::draft_sync::Push,
         Result<Option<crate::domain::model::RemoteDraft>, SlackError>,
     ),
+    /// A draft's file, by its key there, is in Slack now; `None` if it
+    /// could not be put there.
+    DraftFileStored(ComposeTarget, uuid::Uuid, Option<String>),
+    /// A file attached to a draft elsewhere.
+    DraftFileFetched(
+        ComposeTarget,
+        uuid::Uuid,
+        Result<crate::ui::attachments::PreparedFile, SlackError>,
+    ),
     Live(LiveStatus),
     HuddleNamed {
         conversation_id: String,
@@ -738,7 +747,10 @@ impl ChatApp {
         let drafted: HashSet<&str> = self
             .drafts
             .iter()
-            .filter(|(target, draft)| target.thread_ts.is_none() && !draft.text.trim().is_empty())
+            .filter(|(target, draft)| {
+                target.thread_ts.is_none()
+                    && (!draft.text.trim().is_empty() || !draft.attachments.is_empty())
+            })
             .map(|(target, _)| target.conversation_id.as_str())
             .collect();
         egui::ScrollArea::vertical()
@@ -1450,6 +1462,20 @@ impl ChatApp {
 
     fn compose(&mut self, ui: &mut egui::Ui, target: &ComposeTarget, hint: &str) {
         self.invite_bar(ui, target);
+        let wanted = self
+            .drafts
+            .get_mut(target)
+            .map(|draft| draft.attachments.claim_fetches())
+            .unwrap_or_default();
+        for (key, id) in wanted {
+            let target = target.clone();
+            self.spawn(move |service| {
+                let file = service
+                    .draft_file(&id)
+                    .map(crate::ui::attachments::PreparedFile::new);
+                UiEvent::DraftFileFetched(target, key, file)
+            });
+        }
         let draft = self.drafts.entry(target.clone()).or_default();
         if draft.text.is_empty()
             && draft.attachments.is_empty()
@@ -2525,22 +2551,51 @@ impl ChatApp {
                 UiEvent::DraftsListed(result) => {
                     // A failure is retried by `save_drafts`; local drafts keep working.
                     if let Ok(remote) = result {
-                        let texts = self.draft_texts();
+                        let texts = self.draft_contents();
                         for (key, text) in self.draft_sync.load(remote, &texts) {
-                            self.set_draft_text(key, text);
+                            self.set_draft(key, text);
                         }
                     }
                 }
                 UiEvent::DraftPushed(push, result) => {
                     let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
-                    let (key, text) = match &push {
-                        crate::application::draft_sync::Push::Save { key, text, .. } => {
-                            (key, text.as_str())
+                    let (key, content) = match &push {
+                        crate::application::draft_sync::Push::Save { key, content, .. } => {
+                            (key, content.clone())
                         }
-                        crate::application::draft_sync::Push::Delete { key, .. } => (key, ""),
+                        crate::application::draft_sync::Push::Delete { key, .. } => {
+                            (key, Default::default())
+                        }
                     };
+                    let kept = match &result {
+                        Ok(draft) => draft.as_ref().map(|draft| draft.file_ids.clone()),
+                        // Slack refused the draft; if that is over its files,
+                        // at least the text gets through next time.
+                        Err(error) => (error.0.starts_with("drafts.")
+                            && !error.0.ends_with("ratelimited")
+                            && !error.0.ends_with("rate limited"))
+                        .then(Vec::new),
+                    };
+                    if let Some(kept) = kept
+                        && let Some(draft) = self.drafts.get_mut(&ComposeTarget {
+                            conversation_id: key.0.clone(),
+                            thread_ts: key.1.clone(),
+                        })
+                    {
+                        draft.attachments.saved(&content.file_ids, &kept);
+                    }
                     self.draft_sync
-                        .pushed(key, text, result.map_err(|_| ()), now);
+                        .pushed(key, &content, result.map_err(|_| ()), now);
+                }
+                UiEvent::DraftFileStored(target, key, id) => {
+                    if let Some(draft) = self.drafts.get_mut(&target) {
+                        draft.attachments.uploaded(key, id);
+                    }
+                }
+                UiEvent::DraftFileFetched(target, key, result) => {
+                    if let Some(draft) = self.drafts.get_mut(&target) {
+                        draft.attachments.fetched(key, result, &self.ctx);
+                    }
                 }
                 UiEvent::PeopleLoaded(result) => {
                     if let (Ok(people), Some(workspace)) = (result, &mut self.workspace) {
@@ -2824,14 +2879,14 @@ impl ChatApp {
             }
             LiveEvent::DraftSaved(draft) => {
                 let key = (draft.conversation_id.clone(), draft.thread_ts.clone());
-                let local = self.draft_texts().remove(&key).unwrap_or_default();
+                let local = self.draft_contents().remove(&key).unwrap_or_default();
                 if let Some(text) = self.draft_sync.remote_saved(draft, &local) {
-                    self.set_draft_text(key, text);
+                    self.set_draft(key, text);
                 }
             }
             LiveEvent::DraftDeleted { id } => {
-                if let Some(key) = self.draft_sync.remote_deleted(&id, &self.draft_texts()) {
-                    self.set_draft_text(key, String::new());
+                if let Some(key) = self.draft_sync.remote_deleted(&id, &self.draft_contents()) {
+                    self.set_draft(key, Default::default());
                 }
             }
             LiveEvent::EmojiChanged => {
@@ -2859,17 +2914,20 @@ impl ChatApp {
         }
     }
 
-    /// Draft texts worth keeping, keyed like the drafts file.
-    fn draft_texts(&self) -> crate::infrastructure::draft_store::Drafts {
+    /// Draft contents worth keeping, keyed like the drafts file.
+    fn draft_contents(&self) -> crate::infrastructure::draft_store::Drafts {
         self.drafts
             .iter()
-            .filter(|(_, draft)| !draft.text.trim().is_empty())
             .map(|(target, draft)| {
                 (
                     (target.conversation_id.clone(), target.thread_ts.clone()),
-                    draft.text.clone(),
+                    crate::domain::model::DraftContent::new(
+                        draft.text.clone(),
+                        draft.attachments.file_ids(),
+                    ),
                 )
             })
+            .filter(|(_, content)| !content.is_empty())
             .collect()
     }
 
@@ -2880,7 +2938,7 @@ impl ChatApp {
             return;
         }
         self.drafts_checked = Instant::now();
-        let texts = self.draft_texts();
+        let texts = self.draft_contents();
         let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
         if self.workspace.is_some()
             && !self.draft_sync.is_loaded()
@@ -2889,6 +2947,24 @@ impl ChatApp {
                 .is_none_or(|at| at.elapsed() >= DRAFT_LIST_RETRY)
         {
             self.list_drafts();
+        }
+        if self.draft_sync.is_loaded() {
+            let uploads: Vec<_> = self
+                .drafts
+                .iter_mut()
+                .flat_map(|(target, draft)| {
+                    let files = draft.attachments.claim_uploads();
+                    files
+                        .into_iter()
+                        .map(|(key, file)| (target.clone(), key, file))
+                })
+                .collect();
+            for (target, key, file) in uploads {
+                self.spawn(move |service| {
+                    let id = service.store_draft_file(&file).ok();
+                    UiEvent::DraftFileStored(target, key, id)
+                });
+            }
         }
         self.draft_sync.observe(&texts, now);
         for push in self.draft_sync.due(&texts, now) {
@@ -2913,24 +2989,28 @@ impl ChatApp {
     fn restore_drafts(&mut self) {
         let (texts, synced) = self.draft_store.load();
         for (key, text) in texts {
-            self.set_draft_text(key, text);
+            self.set_draft(key, text);
         }
         self.draft_sync = crate::application::draft_sync::DraftSync::new(synced);
-        self.saved_drafts = (self.draft_texts(), self.draft_sync.synced().clone());
+        self.saved_drafts = (self.draft_contents(), self.draft_sync.synced().clone());
     }
 
-    fn set_draft_text(
+    fn set_draft(
         &mut self,
         (conversation_id, thread_ts): (String, Option<String>),
-        text: String,
+        content: crate::domain::model::DraftContent,
     ) {
-        self.drafts
+        let draft = self
+            .drafts
             .entry(ComposeTarget {
                 conversation_id,
                 thread_ts,
             })
-            .or_default()
-            .text = text;
+            .or_default();
+        if draft.text != content.text {
+            draft.text = content.text;
+        }
+        draft.attachments.set_file_ids(&content.file_ids);
     }
 
     fn rebuild_sidebar(&mut self) {
@@ -4332,6 +4412,58 @@ mod tests {
             frame(&mut app, vec![enter(true)]);
             assert_eq!(requests.try_recv().unwrap().text, "next message!");
         }
+    }
+
+    #[test]
+    fn attachments_stay_with_their_draft_across_channels_and_slack_events() {
+        let mut app = app();
+        let ctx = app.ctx.clone();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(50, 40)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let frame = |app: &mut ChatApp| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| app.conversation(ui));
+                },
+            );
+            output.textures_delta.clear();
+            output.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Text(text)
+                    if text.galley.text().starts_with("Image-"))
+            })
+        };
+        app.select(conversation(&app, "C1"));
+        app.drafts
+            .entry(target("C1"))
+            .or_default()
+            .attachments
+            .paste(
+                crate::infrastructure::clipboard::ClipboardAttachment::Image(png.into_inner()),
+                &ctx,
+            );
+        // Left while the image was still being prepared.
+        app.select(conversation(&app, "C2"));
+        assert!(!frame(&mut app), "not shown in another channel");
+        for text in ["typed on the phone", ""] {
+            app.set_draft(("C1".into(), None), text.into());
+        }
+        app.select(conversation(&app, "C1"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !frame(&mut app) {
+            assert!(Instant::now() < deadline, "the image is back");
+            thread::sleep(Duration::from_millis(10));
+        }
+        app.set_draft(("C1".into(), None), Default::default());
+        assert!(frame(&mut app), "Slack's draft without files keeps it");
     }
 
     #[test]

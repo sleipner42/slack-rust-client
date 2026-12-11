@@ -110,8 +110,7 @@ pub fn composer(
 }
 
 fn can_send(draft: &Draft) -> bool {
-    !draft.attachments.is_preparing()
-        && (!draft.text.trim().is_empty() || !draft.attachments.is_empty())
+    draft.attachments.is_ready() && (!draft.text.trim().is_empty() || !draft.attachments.is_empty())
 }
 
 // Only plain Enter submits. IME confirmation and key-repeat must never send a message.
