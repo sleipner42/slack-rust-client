@@ -150,6 +150,9 @@ pub fn message_list(
             .invisible(),
     );
     offscreen.set_clip_rect(egui::Rect::EVERYTHING);
+    // The same message can show in several panes (a thread root also sits in
+    // its channel), each with its own width: keep fold state per pane.
+    let folds = fold_scope(ui, id_salt);
     let mut previous: Option<&DisplayMessage> = None;
     let cache_id = ui.id().with(("message_layout", id_salt));
     let mut cache = ui
@@ -179,7 +182,7 @@ pub fn message_list(
         });
         let compact = !day && !new && previous.is_some_and(|previous| can_group(previous, message));
         let expanded = ui
-            .data(|data| data.get_temp::<bool>(fold_id(&message.ts)))
+            .data(|data| data.get_temp::<bool>(fold_id(folds, &message.ts)))
             .unwrap_or(false);
         let editing = context
             .edit
@@ -223,6 +226,7 @@ pub fn message_list(
                 context,
                 &mut toolbar_hover,
                 &offscreen,
+                folds,
             );
             selecting |= row.selecting;
             if let Some(row_action) = row.action {
@@ -315,6 +319,7 @@ fn message_row(
     context: &mut MessageContext<'_>,
     toolbar_hover: &mut ToolbarHover,
     offscreen: &egui::Ui,
+    folds: egui::Id,
 ) -> MessageListOutput {
     let menu = toolbar_hover.menus.with(&message.ts);
     let mut action = None;
@@ -402,7 +407,7 @@ fn message_row(
                         }
                         None => {
                             let (folded_fade, body_selecting) =
-                                folded_blocks(ui, message, context, offscreen);
+                                folded_blocks(ui, message, context, offscreen, folds);
                             fade = folded_fade;
                             selecting |= body_selecting;
                         }
@@ -1570,8 +1575,9 @@ fn folded_blocks(
     message: &DisplayMessage,
     context: &mut MessageContext<'_>,
     offscreen: &egui::Ui,
+    folds: egui::Id,
 ) -> (Option<(egui::layers::ShapeIdx, egui::Rect)>, bool) {
-    let id = fold_id(&message.ts);
+    let id = fold_id(folds, &message.ts);
     let expanded = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
     let top = ui.cursor().min;
     let width = ui.available_width();
@@ -1625,8 +1631,12 @@ fn folded_blocks(
     (fade, selecting)
 }
 
-fn fold_id(ts: &str) -> egui::Id {
-    egui::Id::new(("message_fold", ts))
+fn fold_scope(ui: &egui::Ui, id_salt: &str) -> egui::Id {
+    ui.id().with(("message_fold", id_salt))
+}
+
+fn fold_id(folds: egui::Id, ts: &str) -> egui::Id {
+    folds.with(ts)
 }
 
 fn fade_out(rect: egui::Rect, color: egui::Color32) -> egui::Shape {
@@ -2505,6 +2515,7 @@ mod tests {
             message
         };
         let mut images = ImageCache::new(service, ctx.clone());
+        let scope = std::cell::Cell::new(egui::Id::NULL);
         let mut height = |messages: &[DisplayMessage]| {
             let mut height = 0.0;
             let mut output = ctx.run_ui(
@@ -2516,6 +2527,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
+                    scope.set(fold_scope(ui, "fold"));
                     message_list(
                         ui,
                         "fold",
@@ -2545,7 +2557,7 @@ mod tests {
             (height, clipped)
         };
         let expand = |ts: &str, expanded: bool| {
-            ctx.data_mut(|data| data.insert_temp(fold_id(ts), expanded));
+            ctx.data_mut(|data| data.insert_temp(fold_id(scope.get(), ts), expanded));
         };
         let long = [message("1790000000", 60)];
         let (folded, clipped) = height(&long);
@@ -2574,6 +2586,86 @@ mod tests {
             "medium height {medium_height}"
         );
         assert!(!clipped, "medium messages are not cut off");
+    }
+
+    #[test]
+    fn a_thread_root_folds_in_the_thread_even_while_its_channel_shows_it_whole() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let service = Arc::new(ChatService::new(Arc::new(DemoGateway::new())));
+        let workspace = service.load_workspace().unwrap();
+        let mut root = service.messages("C1").unwrap().remove(0);
+        root.avatar_url = None;
+        root.attachments.clear();
+        root.reactions.clear();
+        root.reply_count = 0;
+        // Wraps to a few lines in the wide channel, past the fold in the narrow thread.
+        root.blocks = vec![Block::Paragraph(vec![Inline::Text {
+            text: "supplier order confirmations omit the invoice block ".repeat(40),
+            style: TextStyle::default(),
+        }])];
+        let mut images = ImageCache::new(service, ctx.clone());
+        let mut frame = || {
+            let mut thread = egui::Rect::NOTHING;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 1200.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut context = MessageContext {
+                        huddles: &Default::default(),
+                        huddle_call: None,
+                        people: &[],
+                        preferred: &[],
+                        emoji: &workspace.emoji,
+                        images: &mut images,
+                        self_user_id: "me",
+                        allow_threads: true,
+                        outbox: &Outbox::default(),
+                        new_after: None,
+                        edit: None,
+                    };
+                    let pane = |ui: &mut egui::Ui, x: f32, width: f32| {
+                        ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                            egui::pos2(x, 0.0),
+                            egui::vec2(width, 1200.0),
+                        )))
+                    };
+                    let mut channel = pane(ui, 0.0, 1000.0);
+                    message_list(
+                        &mut channel,
+                        "C1",
+                        std::slice::from_ref(&root),
+                        &mut context,
+                    );
+                    let mut side = pane(ui, 1020.0, 360.0);
+                    message_list(
+                        &mut side,
+                        "thread",
+                        std::slice::from_ref(&root),
+                        &mut context,
+                    );
+                    thread = side.min_rect();
+                },
+            );
+            output.textures_delta.clear();
+            let leaked = output.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Text(text)
+                    if text.pos.x > 1010.0
+                        && clipped.clip_rect.intersect(text.visual_bounding_rect()).max.y
+                            > thread.max.y + 1.0)
+            });
+            (thread.height(), leaked)
+        };
+        for _ in 0..4 {
+            let (height, leaked) = frame();
+            assert!(height < FOLD_THRESHOLD, "thread root height {height}");
+            assert!(!leaked, "folded text drawn below the thread root");
+        }
     }
 
     #[test]
