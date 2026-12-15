@@ -114,6 +114,8 @@ struct ToolbarHover {
     current: Option<HoveredToolbar>,
     /// Where this list's message menus keep their state.
     menus: egui::Id,
+    /// Where this list's folded bodies keep their state.
+    folds: egui::Id,
 }
 
 pub(super) const QUICK_REACTIONS: [(&str, &str); 3] = [
@@ -169,6 +171,7 @@ pub fn message_list(
         previous: cache.toolbar.take(),
         current: None,
         menus: ui.id().with("message_menus"),
+        folds,
     };
     let mut measured = false;
     for message in messages {
@@ -226,7 +229,6 @@ pub fn message_list(
                 context,
                 &mut toolbar_hover,
                 &offscreen,
-                folds,
             );
             selecting |= row.selecting;
             if let Some(row_action) = row.action {
@@ -319,7 +321,6 @@ fn message_row(
     context: &mut MessageContext<'_>,
     toolbar_hover: &mut ToolbarHover,
     offscreen: &egui::Ui,
-    folds: egui::Id,
 ) -> MessageListOutput {
     let menu = toolbar_hover.menus.with(&message.ts);
     let mut action = None;
@@ -407,7 +408,7 @@ fn message_row(
                         }
                         None => {
                             let (folded_fade, body_selecting) =
-                                folded_blocks(ui, message, context, offscreen, folds);
+                                folded_blocks(ui, message, context, offscreen, toolbar_hover.folds);
                             fade = folded_fade;
                             selecting |= body_selecting;
                         }
