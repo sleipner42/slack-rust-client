@@ -4119,11 +4119,16 @@ mod tests {
             .unwrap();
         app.drain_events();
         assert!(app.unlisted.contains("C2"), "reloads once for it");
-        next_event(&mut app, |event| {
-            matches!(event, UiEvent::ConversationsLoaded(..))
-        });
-        let workspace = app.workspace.as_ref().unwrap();
-        assert!(workspace.conversations.iter().any(|c| c.id == "C2"));
+        let listed = |app: &ChatApp| {
+            let workspace = app.workspace.as_ref().unwrap();
+            workspace.conversations.iter().any(|c| c.id == "C2")
+        };
+        // The reload may already have landed while the counts were handled.
+        while !listed(&app) {
+            next_event(&mut app, |event| {
+                matches!(event, UiEvent::ConversationsLoaded(..))
+            });
+        }
     }
 
     #[test]
