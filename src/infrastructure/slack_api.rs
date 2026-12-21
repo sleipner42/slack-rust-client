@@ -656,6 +656,13 @@ impl SlackGateway for SlackHttpGateway {
         if let Some(thread_ts) = thread_ts {
             params.push(("thread_ts", thread_ts));
         }
+        // Slack's own clients get a card for a linked message; API posts must ask.
+        if text
+            .split_whitespace()
+            .any(|word| crate::domain::message_text::linked_message(word).is_some())
+        {
+            params.push(("unfurl_links", "true"));
+        }
         let body = self.call("chat.postMessage", &params)?;
         body["ts"].as_str().or_else(|| body["message"]["ts"].as_str())
             .filter(|ts| !ts.is_empty())

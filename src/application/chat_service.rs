@@ -5,7 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::application::emoji_catalog::EmojiCatalog;
 use crate::domain::gateway::SlackGateway;
-use crate::domain::message_text::{Block, EditableText, NameLookup, parse_message_text};
+use crate::domain::message_text::{
+    Block, EditableText, NameLookup, parse_message_text, without_shared_links,
+};
 use crate::domain::model::{
     Attachment, Author, Card, ChimeJoin, Conversation, ConversationKind, Extras, Message, Reaction,
     ReadState, SharedMessage, SidebarSection, SlackError, UserProfile,
@@ -1067,6 +1069,12 @@ fn display_message(
             profile.and_then(|p| p.avatar_url),
         ),
     };
+    // The card already leads to a shared message; its link would only repeat it.
+    let body = without_shared_links(&message.text, |channel, ts| {
+        message.shares.iter().any(|share| {
+            share.channel_id.as_deref() == Some(channel) && share.ts.as_deref() == Some(ts)
+        })
+    });
     let mut display = DisplayMessage {
         client_msg_id: message.client_msg_id.clone(),
         layout_key: 0,
@@ -1074,7 +1082,7 @@ fn display_message(
         author_key,
         author,
         avatar_url,
-        blocks: parse_message_text(&message.text, names),
+        blocks: parse_message_text(body, names),
         thread_ts: message.thread_ts.clone(),
         reply_count: message.reply_count,
         reactions: message.reactions.clone(),
@@ -1286,6 +1294,22 @@ mod tests {
             "Slack's caption when the channel stays unknown"
         );
         assert_eq!(shown.shares[1].channel_name, None);
+
+        // A message shared from this app: its card replaces the link.
+        let link = "https://team.slack.com/archives/C9/p1797634515572729";
+        let mut sent = message;
+        sent.text = format!("look\n<{link}>");
+        let body = |message: &Message| {
+            crate::domain::message_text::plain_text(&service.display(message).blocks)
+        };
+        assert_eq!(body(&sent), format!("look\n{link}"), "no card for it yet");
+        sent.shares[0].ts = Some("1797634515.572729".into());
+        assert_eq!(body(&sent), "look");
+        assert_eq!(
+            service.display(&sent).text,
+            sent.text,
+            "edits keep the link"
+        );
     }
 
     #[test]

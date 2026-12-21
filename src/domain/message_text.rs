@@ -238,6 +238,43 @@ fn clipboard_inline(inline: &Inline) -> String {
     }
 }
 
+/// The channel and timestamp a link to a Slack message points at. Takes a bare
+/// link, or Slack's `<url>` and `<url|url>`.
+pub fn linked_message(link: &str) -> Option<(&str, String)> {
+    let link = link
+        .strip_prefix('<')
+        .and_then(|link| link.strip_suffix('>'))
+        .unwrap_or(link);
+    let url = match link.split_once('|') {
+        Some((url, label)) if url == label => url,
+        Some(_) => return None,
+        None => link,
+    };
+    let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
+    if !host.ends_with(".slack.com") {
+        return None;
+    }
+    let (channel, message) = path.strip_prefix("archives/")?.split_once('/')?;
+    let digits = message.strip_prefix('p')?.split(['?', '#']).next()?;
+    if digits.len() <= 6 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let (seconds, fraction) = digits.split_at(digits.len() - 6);
+    Some((channel, format!("{seconds}.{fraction}")))
+}
+
+/// The text without closing lines that only link to a message shown as a card.
+pub fn without_shared_links(text: &str, is_shown: impl Fn(&str, &str) -> bool) -> &str {
+    let mut text = text;
+    loop {
+        let (before, last) = text.trim_end().rsplit_once('\n').unwrap_or(("", text));
+        match linked_message(last.trim()) {
+            Some((channel, ts)) if is_shown(channel, &ts) => text = before,
+            _ => return text,
+        }
+    }
+}
+
 pub fn mentions_user(raw: &str, user_id: &str) -> bool {
     raw.contains(&format!("<@{user_id}>"))
         || raw.contains(&format!("<@{user_id}|"))
@@ -825,6 +862,32 @@ mod tests {
         Inline::Text {
             text: value.to_string(),
             style,
+        }
+    }
+
+    #[test]
+    fn links_to_shared_messages_are_hidden_only_when_alone_and_shown() {
+        let link = "https://team.slack.com/archives/C9/p1797634515572729?thread_ts=1.0&amp;cid=C9";
+        assert_eq!(
+            linked_message(link),
+            Some(("C9", String::from("1797634515.572729")))
+        );
+        assert_eq!(
+            linked_message("https://x.io/archives/C9/p1797634515572729"),
+            None
+        );
+        assert_eq!(linked_message("https://team.slack.com/archives/C9"), None);
+        let shown = |channel: &str, ts: &str| (channel, ts) == ("C9", "1797634515.572729");
+        let hide = |text: &str| without_shared_links(text, shown).to_owned();
+        assert_eq!(hide(&format!("look\n{link}")), "look");
+        assert_eq!(hide(&format!("look\n<{link}|{link}>")), "look");
+        assert_eq!(hide(link), "");
+        for kept in [
+            format!("see {link}"),
+            format!("look\n<{link}|the post>"),
+            "look\nhttps://team.slack.com/archives/C1/p1797634515572729".into(),
+        ] {
+            assert_eq!(hide(&kept), kept);
         }
     }
 
