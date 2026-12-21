@@ -176,6 +176,17 @@ pub fn message_cards(message: &Value, own_text: &str) -> Vec<Card> {
         .collect()
 }
 
+/// What a shared message had attached: Slack nests it in the share.
+pub fn shared_cards(share: &Value, own_text: &str) -> Vec<Card> {
+    share["children"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|child| !is_shared_message(child) && child["hidden"].as_bool() != Some(true))
+        .filter_map(|child| card(child, own_text))
+        .collect()
+}
+
 fn attachments(message: &Value) -> impl Iterator<Item = &Value> {
     message["attachments"].as_array().into_iter().flatten()
 }
@@ -693,6 +704,25 @@ mod tests {
             ]
         );
         assert!(!content.extras.partial);
+    }
+
+    #[test]
+    fn shared_messages_keep_the_previews_nested_in_them() {
+        let raw = serde_json::json!({"ts": "1.0", "user": "U1", "text": "", "attachments": [{
+            "is_share": true, "is_msg_unfurl": true, "author_id": "U2", "channel_id": "C1", "ts": "0.5",
+            "message_blocks": [{"message": {"blocks": [{"type":"section", "text":{"type":"mrkdwn", "text":"Congrats"}}]}}],
+            "children": [
+                {"from_url":"https://x.test/1", "service_name":"X", "title":"Launch", "image_url":"https://x.test/1.png"},
+                {"from_url":"https://x.test/2", "title":"Removed", "hidden": true}
+            ]
+        }]});
+        let share = parse_message(&raw).unwrap().shares.remove(0);
+        assert_eq!(share.text, "Congrats");
+        let [card] = &share.cards[..] else {
+            panic!("{:?}", share.cards);
+        };
+        assert_eq!(card.text, "*Launch*");
+        assert_eq!(card.attachments.len(), 1);
     }
 
     #[test]

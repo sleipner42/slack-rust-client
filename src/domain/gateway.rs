@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::domain::model::{
-    Conversation, LiveEvent, Message, ReadState, RemoteDraft, SavedMessage, SavedTodo,
+    Conversation, LiveEvent, Message, MessageRef, ReadState, RemoteDraft, SavedMessage, SavedTodo,
     SavedTodoPage, SidebarSection, SlackError, UserProfile,
 };
 
@@ -91,6 +91,18 @@ pub trait SlackGateway: Send + Sync {
         thread_ts: Option<&str>,
         client_msg_id: &str,
     ) -> Result<String, SlackError>;
+    /// Post a message to a conversation as a card, under an optional comment.
+    fn share_message(
+        &self,
+        _message: &MessageRef,
+        _conversation_id: &str,
+        _comment: &str,
+        _client_msg_id: &str,
+    ) -> Result<String, SlackError> {
+        Err(SlackError(
+            "Sharing messages is unavailable for this workspace.".into(),
+        ))
+    }
     fn update_message(
         &self,
         _conversation_id: &str,

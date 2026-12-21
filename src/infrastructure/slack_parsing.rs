@@ -225,7 +225,9 @@ fn parse_share(attachment: &Value) -> SharedMessage {
     if attachment["image_url"].is_string() || attachment["thumb_url"].is_string() {
         attachments.push(parse_attachment(attachment));
     }
+    let cards = super::block_text::shared_cards(attachment, &content.text);
     SharedMessage {
+        cards,
         author,
         avatar_url: attachment["author_icon"].as_str().map(str::to_owned),
         ts,
@@ -851,6 +853,7 @@ mod tests {
         assert_eq!(
             message.shares,
             vec![SharedMessage {
+                cards: Vec::new(),
                 extras: Default::default(),
                 author: Author::User("U2".into()),
                 avatar_url: Some("https://example.test/mart.png".into()),

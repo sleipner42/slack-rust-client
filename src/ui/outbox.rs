@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 
 use crate::application::chat_service::DisplayMessage;
-use crate::domain::model::SlackError;
+use crate::domain::model::{MessageRef, SlackError};
 
 use super::composer::ComposeTarget;
 
@@ -11,6 +11,8 @@ pub struct SendRequest {
     pub target: ComposeTarget,
     pub text: String,
     pub uploads: crate::domain::uploads::UploadBatch,
+    /// The message to share, with `text` as the comment.
+    pub share: Option<MessageRef>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -213,6 +215,7 @@ mod tests {
             },
             text: "The same text\non two lines".into(),
             uploads: Default::default(),
+            share: None,
         };
         let message = service.outgoing_message(&request.text, thread, id);
         (request, message)

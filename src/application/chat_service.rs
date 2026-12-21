@@ -9,8 +9,8 @@ use crate::domain::message_text::{
     Block, EditableText, NameLookup, parse_message_text, without_shared_links,
 };
 use crate::domain::model::{
-    Attachment, Author, Card, ChimeJoin, Conversation, ConversationKind, Extras, Message, Reaction,
-    ReadState, SharedMessage, SidebarSection, SlackError, UserProfile,
+    Attachment, Author, Card, ChimeJoin, Conversation, ConversationKind, Extras, Message,
+    MessageRef, Reaction, ReadState, SharedMessage, SidebarSection, SlackError, UserProfile,
 };
 use crate::domain::sidebar::{SidebarGroup, SidebarInput, build_sidebar};
 
@@ -66,6 +66,8 @@ pub struct DisplayShare {
     pub attachments: Vec<Attachment>,
     #[serde(default)]
     pub extras: Extras,
+    #[serde(default)]
+    pub cards: Vec<DisplayCard>,
 }
 
 /// See [`Card`].
@@ -685,6 +687,36 @@ impl ChatService {
             .post_message(conversation_id, text, thread_ts, client_msg_id)
     }
 
+    pub fn share(
+        &self,
+        message: &MessageRef,
+        conversation_id: &str,
+        comment: &str,
+        client_msg_id: &str,
+    ) -> Result<String, SlackError> {
+        self.gateway
+            .share_message(message, conversation_id, comment, client_msg_id)
+    }
+
+    /// The card a message will be once shared, until Slack's own arrives.
+    pub fn outgoing_share(&self, message: &DisplayMessage, conversation_id: &str) -> DisplayShare {
+        let in_thread = message.thread_ts.is_some();
+        let (context, channel_name) = share_place(conversation_id, in_thread, &CachedNames(self));
+        DisplayShare {
+            author: message.author.clone(),
+            avatar_url: message.avatar_url.clone(),
+            ts: Some(message.ts.clone()),
+            context,
+            blocks: message.blocks.clone(),
+            channel_id: Some(conversation_id.to_owned()),
+            thread_ts: message.thread_ts.clone(),
+            channel_name,
+            attachments: message.attachments.clone(),
+            extras: message.extras.clone(),
+            cards: message.cards.clone(),
+        }
+    }
+
     pub fn send_files(
         &self,
         conversation_id: &str,
@@ -1027,6 +1059,9 @@ fn referenced_users(messages: &[Message]) -> Vec<String> {
                 users.0.borrow_mut().insert(id.clone());
             }
             parse_message_text(&share.text, &users);
+            for card in &share.cards {
+                parse_message_text(&card.text, &users);
+            }
         }
     }
     users.0.into_inner().into_iter().collect()
@@ -1134,29 +1169,18 @@ fn display_share(
         }
         Author::Named(name) => (name.clone(), share.avatar_url.clone()),
     };
-    let channel = share
+    let (place, channel_name) = share
         .channel_id
         .as_deref()
-        .map(|id| (id, names.conversation_name(id)))
-        .filter(|(id, name)| id != name);
-    let context = match channel.clone() {
-        Some((id, name)) => {
-            let place = if id.starts_with('D') {
-                String::from("a direct message")
-            } else {
-                format!("#{name}")
-            };
-            Some(format!(
-                "{} in {place}",
-                if share.in_thread { "Thread" } else { "Posted" }
-            ))
-        }
-        None => share
+        .map(|id| share_place(id, share.in_thread, names))
+        .unwrap_or_default();
+    let context = place.or_else(|| {
+        share
             .footer
             .as_deref()
             .map(|footer| plain_markup(footer, names))
-            .filter(|footer| !footer.is_empty()),
-    };
+            .filter(|footer| !footer.is_empty())
+    });
     DisplayShare {
         author,
         avatar_url,
@@ -1165,12 +1189,33 @@ fn display_share(
         blocks: parse_message_text(&share.text, names),
         channel_id: share.channel_id.clone(),
         thread_ts: share.thread_ts.clone(),
-        channel_name: channel
-            .filter(|(id, _)| !id.starts_with('D'))
-            .map(|(_, name)| name),
+        channel_name,
         attachments: share.attachments.clone(),
         extras: share.extras.clone(),
+        cards: share
+            .cards
+            .iter()
+            .map(|card| display_card(card, names))
+            .collect(),
     }
+}
+
+/// Where a shared message was posted, such as "Thread in #general", and the
+/// channel's name; `None` while the conversation is unknown.
+fn share_place(
+    conversation_id: &str,
+    in_thread: bool,
+    names: &dyn NameLookup,
+) -> (Option<String>, Option<String>) {
+    let name = names.conversation_name(conversation_id);
+    if name == conversation_id {
+        return (None, None);
+    }
+    let kind = if in_thread { "Thread" } else { "Posted" };
+    if conversation_id.starts_with('D') {
+        return (Some(format!("{kind} in a direct message")), None);
+    }
+    (Some(format!("{kind} in #{name}")), Some(name))
 }
 
 fn display_card(card: &Card, names: &dyn NameLookup) -> DisplayCard {
@@ -1252,6 +1297,7 @@ mod tests {
         let service = ChatService::new(Arc::new(DemoGateway::new()));
         service.load_workspace().unwrap();
         let share = |channel: &str| SharedMessage {
+            cards: vec![],
             extras: Default::default(),
             author: Author::Named("Someone".into()),
             avatar_url: None,

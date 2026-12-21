@@ -244,6 +244,15 @@ pub struct SharedMessage {
     pub text: String,
     pub attachments: Vec<Attachment>,
     pub extras: Extras,
+    /// Link previews and app attachments of the original.
+    pub cards: Vec<Card>,
+}
+
+/// Where a message is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MessageRef {
+    pub conversation_id: String,
+    pub ts: String,
 }
 
 impl Message {

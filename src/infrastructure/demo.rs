@@ -448,6 +448,42 @@ impl SlackGateway for DemoGateway {
         }
         Ok(ts)
     }
+    fn share_message(
+        &self,
+        message: &MessageRef,
+        conversation_id: &str,
+        comment: &str,
+        client_msg_id: &str,
+    ) -> Result<String, SlackError> {
+        let share = {
+            let messages = self.messages.lock().unwrap();
+            let original = messages
+                .get(&message.conversation_id)
+                .and_then(|list| list.iter().find(|m| m.ts == message.ts))
+                .ok_or_else(|| SlackError("message_not_found".into()))?;
+            SharedMessage {
+                author: original.author.clone(),
+                avatar_url: None,
+                ts: Some(original.ts.clone()),
+                channel_id: Some(message.conversation_id.clone()),
+                in_thread: original.is_thread_reply(),
+                thread_ts: original.thread_ts.clone(),
+                footer: None,
+                text: original.text.clone(),
+                attachments: original.attachments.clone(),
+                extras: original.extras.clone(),
+                cards: original.cards.clone(),
+            }
+        };
+        let ts = self.post_message(conversation_id, comment, None, client_msg_id)?;
+        let mut messages = self.messages.lock().unwrap();
+        let list = messages.entry(conversation_id.into()).or_default();
+        if let Some(posted) = list.iter_mut().find(|m| m.ts == ts) {
+            posted.shares = vec![share];
+        }
+        Ok(ts)
+    }
+
     fn permalink(&self, conversation_id: &str, ts: &str) -> Result<String, SlackError> {
         Ok(format!(
             "https://demo.slack.com/archives/{conversation_id}/p{}",

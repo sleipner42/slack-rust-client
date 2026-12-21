@@ -10,7 +10,9 @@ use egui::AtomExt as _;
 use crate::application::chat_service::{ChatService, Conversations, DisplayMessage, Workspace};
 use crate::application::live_updates::{LiveStatus, spawn_live_updates};
 use crate::domain::gateway::RealtimeSource;
-use crate::domain::model::{Conversation, LiveEvent, ReadState, SlackError, ts_seconds};
+use crate::domain::model::{
+    Conversation, LiveEvent, MessageRef, ReadState, SlackError, ts_seconds,
+};
 use crate::domain::notify::should_notify;
 use crate::domain::sidebar::{SidebarInput, build_sidebar};
 use crate::domain::unread::{record_incoming, record_read};
@@ -189,11 +191,6 @@ enum UiEvent {
     OpenFromNotification {
         conversation_id: String,
         thread_ts: Option<String>,
-    },
-    ShareLinked {
-        destination: Conversation,
-        comment: String,
-        link: Result<String, SlackError>,
     },
     MarkedUnread(String, Result<(), SlackError>),
     Reminded(&'static str, Result<(), SlackError>),
@@ -465,7 +462,14 @@ impl ChatApp {
         let send_ctx = ctx.clone();
         thread::spawn(move || {
             while let Ok(mut request) = send_queue.recv() {
-                let result = if request.uploads.files.is_empty() {
+                let result = if let Some(message) = &request.share {
+                    send_service.share(
+                        message,
+                        &request.target.conversation_id,
+                        &request.text,
+                        &request.id,
+                    )
+                } else if request.uploads.files.is_empty() {
                     send_service.send(
                         &request.target.conversation_id,
                         &request.text,
@@ -916,11 +920,11 @@ impl ChatApp {
                 comment,
             } => {
                 let share = self.share.take().unwrap();
-                self.spawn(move |service| UiEvent::ShareLinked {
-                    destination,
-                    comment,
-                    link: service.permalink(&share.conversation_id, &share.ts),
-                });
+                let original = MessageRef {
+                    conversation_id: share.conversation_id,
+                    ts: share.ts,
+                };
+                self.queue_share(original, destination.id, comment);
             }
         }
     }
@@ -1730,6 +1734,36 @@ impl ChatApp {
                 files,
                 ..Default::default()
             },
+            share: None,
+        };
+        self.outbox.insert(request.clone(), message);
+        self.scroll_after_send.insert(request.target.clone());
+        self.dispatch_send(request);
+    }
+
+    fn queue_share(&mut self, original: MessageRef, conversation_id: String, comment: String) {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut message = self.service.outgoing_message(&comment, None, &id);
+        message.shares = self
+            .messages
+            .iter()
+            .chain(self.thread.iter().flat_map(|thread| &thread.messages))
+            .find(|message| message.ts == original.ts)
+            .map(|shared| {
+                self.service
+                    .outgoing_share(shared, &original.conversation_id)
+            })
+            .into_iter()
+            .collect();
+        let request = SendRequest {
+            id,
+            target: ComposeTarget {
+                conversation_id,
+                thread_ts: None,
+            },
+            text: comment,
+            uploads: Default::default(),
+            share: Some(original),
         };
         self.outbox.insert(request.clone(), message);
         self.scroll_after_send.insert(request.target.clone());
@@ -2494,6 +2528,22 @@ impl ChatApp {
                 }
                 UiEvent::MessageSent(request, result) => {
                     self.outbox.update_uploads(&request);
+                    // The destination is often not the conversation on screen.
+                    if request.share.is_some() {
+                        let id = &request.target.conversation_id;
+                        let place = self
+                            .workspace
+                            .iter()
+                            .flat_map(|workspace| &workspace.conversations)
+                            .find(|conversation| conversation.id == *id)
+                            .map_or_else(|| id.clone(), conversation_label);
+                        match &result {
+                            Ok(_) => notify(&format!("Shared to {place}")),
+                            Err(error) => {
+                                notify(&format!("Could not share the message to {place}: {error}"))
+                            }
+                        }
+                    }
                     self.outbox.finish(&request.id, result);
                     self.refresh_conversation(&request.target.conversation_id);
                 }
@@ -2529,32 +2579,6 @@ impl ChatApp {
                         notify("Image copied to the clipboard");
                     }
                     Err(error) => notify(&format!("Could not copy the image: {error}")),
-                },
-                UiEvent::ShareLinked {
-                    destination,
-                    comment,
-                    link,
-                } => match link {
-                    Ok(link) => {
-                        // Slack unfurls a message link as the shared-message card.
-                        let text = if comment.is_empty() {
-                            link
-                        } else {
-                            format!("{comment}\n{link}")
-                        };
-                        notify(&format!("Shared to {}", conversation_label(&destination)));
-                        self.queue_message(
-                            ComposeTarget {
-                                conversation_id: destination.id,
-                                thread_ts: None,
-                            },
-                            text,
-                            Vec::new(),
-                        );
-                    }
-                    Err(error) => {
-                        notify(&format!("Could not share the message: {error}"));
-                    }
                 },
                 UiEvent::Downloaded(name, result) => match result {
                     Ok(path) => crate::infrastructure::notifications::show(
@@ -3974,12 +3998,13 @@ mod tests {
     }
 
     #[test]
-    fn sharing_a_message_posts_its_link_with_a_comment() {
+    fn sharing_a_message_posts_it_as_a_card_with_a_comment() {
         let mut app = app();
         let ctx = app.ctx.clone();
         let (send_requests, requests) = channel();
         app.send_requests = send_requests;
-        let ts = app.service.messages("C1").unwrap()[0].ts.clone();
+        app.messages = app.service.messages("C1").unwrap();
+        let ts = app.messages[0].ts.clone();
         app.message_action(target("C1"), MessageAction::Share(ts.clone()));
         let enter = |pressed| egui::Event::Key {
             key: egui::Key::Enter,
@@ -4007,25 +4032,26 @@ mod tests {
             output.textures_delta.clear();
         }
         assert!(app.share.is_none(), "sharing closes the dialog");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let request = loop {
-            let event = app.receiver.recv_timeout(Duration::from_secs(5)).unwrap();
-            app.sender.send(event).unwrap();
-            app.drain_events();
-            match requests.try_recv() {
-                Ok(request) => break request,
-                Err(_) if Instant::now() < deadline => {}
-                Err(error) => panic!("the share is sent: {error}"),
-            }
-        };
+        let request = requests.try_recv().expect("the share is sent");
         assert_eq!(request.target, target("C2"));
-        assert_eq!(
-            request.text,
-            format!(
-                "look\nhttps://demo.slack.com/archives/C1/p{}",
-                ts.replace('.', "")
-            )
-        );
+        assert_eq!(request.text, "look", "no link in the text");
+        let original = MessageRef {
+            conversation_id: "C1".into(),
+            ts: ts.clone(),
+        };
+        assert_eq!(request.share, Some(original.clone()));
+        // The card shows at once, and Slack's own copy replaces it.
+        let shown = app.outbox.messages(&target("C2"), &[]).into_owned();
+        assert_eq!(shown[0].shares[0].ts.as_deref(), Some(ts.as_str()));
+        let sent = app
+            .service
+            .share(&original, "C2", &request.text, &request.id)
+            .unwrap();
+        let history = app.service.messages("C2").unwrap();
+        let posted = history.iter().find(|message| message.ts == sent).unwrap();
+        assert_eq!(posted.shares[0].context, shown[0].shares[0].context);
+        app.outbox.reconcile(&target("C2"), &history);
+        assert!(!app.outbox.has_messages(&target("C2")));
     }
 
     #[test]

@@ -431,8 +431,10 @@ fn message_row(
                             }
                         }
                     }
-                    for share in &message.shares {
-                        let (card_selecting, opened) = shared_card(ui, share, context, offscreen);
+                    for (index, share) in message.shares.iter().enumerate() {
+                        let fold = fold_id(toolbar_hover.folds, &message.ts).with(("share", index));
+                        let (card_selecting, opened) =
+                            shared_card(ui, share, fold, context, offscreen, &mut fades);
                         selecting |= card_selecting;
                         if opened.is_some() {
                             action = opened;
@@ -1010,8 +1012,10 @@ fn extras_row(ui: &mut egui::Ui, blocks: &[Block], extras: &Extras) -> bool {
 fn shared_card(
     ui: &mut egui::Ui,
     share: &DisplayShare,
+    fold: egui::Id,
     context: &mut MessageContext<'_>,
     offscreen: &egui::Ui,
+    fades: &mut Vec<(egui::layers::ShapeIdx, egui::Rect)>,
 ) -> (bool, Option<MessageAction>) {
     let mut selecting = false;
     let mut header_selecting = false;
@@ -1107,6 +1111,24 @@ fn shared_card(
                 files_top.get_or_insert(ui.cursor().top());
                 if let Some(click) = attachment_view(ui, attachment, context.images, false) {
                     file_action = Some(attachment_action(click, attachment));
+                }
+            }
+            for (index, card) in share.cards.iter().enumerate() {
+                files_top.get_or_insert(ui.cursor().top());
+                let shown = message_card(ui, card, fold.with(index), context, offscreen);
+                fades.extend(shown.fade);
+                selecting |= shown.selecting;
+                match shown.click {
+                    Some(CardClick::File(action)) => file_action = Some(action),
+                    Some(CardClick::OpenInSlack) => {
+                        file_action = share.channel_id.clone().zip(share.ts.clone()).map(
+                            |(conversation_id, ts)| MessageAction::OpenInSlack {
+                                conversation_id: Some(conversation_id),
+                                ts,
+                            },
+                        );
+                    }
+                    None => {}
                 }
             }
         })
@@ -2276,6 +2298,7 @@ mod tests {
             style: TextStyle::default(),
         }])];
         message.shares = vec![DisplayShare {
+            cards: Vec::new(),
             extras: Default::default(),
             author: "Mart Bakler".into(),
             avatar_url: None,
@@ -2377,6 +2400,7 @@ mod tests {
         };
         for name in ["review.pdf", "notes.docx"] {
             message.shares = vec![DisplayShare {
+                cards: Vec::new(),
                 extras: Default::default(),
                 author: "Radu".into(),
                 avatar_url: None,
@@ -2465,6 +2489,7 @@ mod tests {
         message.attachments.clear();
         message.reactions.clear();
         message.shares = vec![DisplayShare {
+            cards: Vec::new(),
             extras: Default::default(),
             author: "Mart Bakler".into(),
             avatar_url: None,

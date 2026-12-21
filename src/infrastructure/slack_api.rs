@@ -10,8 +10,8 @@ use serde_json::Value;
 
 use crate::domain::gateway::SlackGateway;
 use crate::domain::model::{
-    Attachment, Author, ChimeJoin, Conversation, Credentials, Message, ReadState, RemoteDraft,
-    SavedMessage, SavedTodo, SavedTodoPage, SidebarSection, SlackError, UserProfile,
+    Attachment, Author, ChimeJoin, Conversation, Credentials, Message, MessageRef, ReadState,
+    RemoteDraft, SavedMessage, SavedTodo, SavedTodoPage, SidebarSection, SlackError, UserProfile,
 };
 use crate::domain::people::Person;
 use crate::infrastructure::slack_parsing::{
@@ -663,11 +663,22 @@ impl SlackGateway for SlackHttpGateway {
         {
             params.push(("unfurl_links", "true"));
         }
-        let body = self.call("chat.postMessage", &params)?;
-        body["ts"].as_str().or_else(|| body["message"]["ts"].as_str())
-            .filter(|ts| !ts.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| SlackError("Slack accepted the request but returned no message timestamp; check the conversation before retrying.".into()))
+        posted_ts(&self.call("chat.postMessage", &params)?)
+    }
+
+    fn share_message(
+        &self,
+        message: &MessageRef,
+        conversation_id: &str,
+        comment: &str,
+        client_msg_id: &str,
+    ) -> Result<String, SlackError> {
+        let params = share_params(message, conversation_id, comment, client_msg_id);
+        let params: Vec<_> = params
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()))
+            .collect();
+        posted_ts(&self.call("chat.shareMessage", &params)?)
     }
 
     fn update_message(
@@ -1042,6 +1053,38 @@ impl SlackGateway for SlackHttpGateway {
     }
 }
 
+fn posted_ts(body: &Value) -> Result<String, SlackError> {
+    body["ts"]
+        .as_str()
+        .or_else(|| body["message"]["ts"].as_str())
+        .filter(|ts| !ts.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| SlackError("Slack accepted the request but returned no message timestamp; check the conversation before retrying.".into()))
+}
+
+/// The request Slack's own Share dialog makes. It is not a documented method:
+/// `channel` and `timestamp` name the original, `share_channel` the destination.
+fn share_params(
+    message: &MessageRef,
+    conversation_id: &str,
+    comment: &str,
+    client_msg_id: &str,
+) -> Vec<(&'static str, String)> {
+    let mut params = vec![
+        ("timestamp", message.ts.clone()),
+        ("channel", message.conversation_id.clone()),
+        ("client_msg_id", client_msg_id.to_owned()),
+        ("text", comment.to_owned()),
+        ("share_channel", conversation_id.to_owned()),
+        ("skip_dlp_user_warning", "false".into()),
+    ];
+    if !comment.trim().is_empty() {
+        let blocks = crate::infrastructure::draft_blocks::draft_blocks(comment);
+        params.push(("blocks", blocks.to_string()));
+    }
+    params
+}
+
 fn valid_upload_url(url: &str) -> bool {
     reqwest::Url::parse(url).ok().is_some_and(|url| {
         url.scheme() == "https"
@@ -1122,6 +1165,24 @@ fn now_ts() -> String {
 #[cfg(test)]
 mod upload_tests {
     use super::*;
+
+    #[test]
+    fn shares_name_the_original_and_the_destination_like_slacks_dialog() {
+        let original = MessageRef {
+            conversation_id: "CFROM".into(),
+            ts: "1.5".into(),
+        };
+        let params: HashMap<_, _> = share_params(&original, "CTO", "*look*", "id")
+            .into_iter()
+            .collect();
+        assert_eq!(params["channel"], "CFROM");
+        assert_eq!(params["timestamp"], "1.5");
+        assert_eq!(params["share_channel"], "CTO");
+        let blocks: Value = serde_json::from_str(&params["blocks"]).unwrap();
+        assert_eq!(blocks[0]["elements"][0]["elements"][0]["text"], "look");
+        let bare = share_params(&original, "CTO", "", "id");
+        assert!(bare.iter().all(|(key, _)| *key != "blocks"));
+    }
 
     #[test]
     fn reaction_replays_are_successful_but_real_errors_are_not_hidden() {
