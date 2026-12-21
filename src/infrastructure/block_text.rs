@@ -1,12 +1,18 @@
 //! Preserve Slack's visible message structure instead of its notification fallback.
 use serde_json::Value;
 
+use crate::domain::message_text::{Align, table_markup, unsupported_markup};
+
 pub fn message_text(message: &Value) -> String {
     let blocks = block_text(&message["blocks"]);
-    let primary = if blocks.is_empty() {
-        message["text"].as_str().unwrap_or("").to_owned()
-    } else {
+    let text = message["text"].as_str().unwrap_or("");
+    let placeholder = blocks.is_empty() && is_placeholder(text);
+    let primary = if !blocks.is_empty() {
         blocks
+    } else if placeholder {
+        String::new()
+    } else {
+        text.to_owned()
     };
     let mut parts = vec![primary];
     for attachment in message["attachments"].as_array().into_iter().flatten() {
@@ -51,11 +57,41 @@ pub fn message_text(message: &Value) -> String {
             parts.push(detail);
         }
     }
-    parts
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    parts.retain(|part| !part.is_empty());
+    // Say what is missing when nothing in the message can be shown.
+    let bare = ["files", "attachments"]
+        .iter()
+        .all(|key| message[*key].as_array().is_none_or(Vec::is_empty));
+    if parts.is_empty() && (placeholder || bare) {
+        match unsupported_kind(&message["blocks"]) {
+            Some(kind) => parts.push(unsupported_markup(&kind)),
+            None => parts.push(text.to_owned()),
+        }
+    }
+    parts.join("\n\n")
+}
+
+/// Slack's own stand-ins for content it does not describe in text.
+fn is_placeholder(text: &str) -> bool {
+    matches!(
+        text.trim(),
+        "This message contains interactive elements." | "This content can't be displayed."
+    )
+}
+
+/// The kind of the first block that [`block_text`] cannot show.
+fn unsupported_kind(blocks: &Value) -> Option<String> {
+    blocks
+        .as_array()?
+        .iter()
+        .filter(|block| {
+            !matches!(
+                block["type"].as_str(),
+                Some("divider" | "header" | "section" | "markdown" | "rich_text" | "context")
+            )
+        })
+        .find_map(|block| block["type"].as_str())
+        .map(|kind| kind.replace('_', " "))
 }
 
 pub fn is_shared_message(attachment: &Value) -> bool {
@@ -66,19 +102,28 @@ pub fn is_shared_message(attachment: &Value) -> bool {
 
 /// The visible text of a shared message, preferring its original blocks.
 pub fn shared_text(attachment: &Value) -> String {
-    let blocks = attachment["message_blocks"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|entry| block_text(&entry["message"]["blocks"]))
+    let originals = || {
+        attachment["message_blocks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|entry| &entry["message"]["blocks"])
+    };
+    let blocks = originals()
+        .map(block_text)
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
-    if blocks.is_empty() {
-        attachment["text"].as_str().unwrap_or("").to_owned()
-    } else {
-        blocks
+    if !blocks.is_empty() {
+        return blocks;
     }
+    let text = attachment["text"].as_str().unwrap_or("");
+    if (text.is_empty() || is_placeholder(text))
+        && let Some(kind) = originals().find_map(unsupported_kind)
+    {
+        return unsupported_markup(&kind);
+    }
+    text.to_owned()
 }
 
 fn block_text(blocks: &Value) -> String {
@@ -106,6 +151,7 @@ fn block_text(blocks: &Value) -> String {
                 }
                 "markdown" => block["text"].as_str().unwrap_or("").into(),
                 "rich_text" => rich_blocks(&block["elements"], 0),
+                "table" | "data_table" => table(block),
                 "context" => block["elements"]
                     .as_array()
                     .into_iter()
@@ -120,6 +166,40 @@ fn block_text(blocks: &Value) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+fn table(block: &Value) -> String {
+    let rows: Vec<Vec<String>> = block["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| Some(row.as_array()?.iter().map(table_cell).collect()))
+        .collect();
+    if rows.iter().all(Vec::is_empty) {
+        return String::new();
+    }
+    let align: Vec<Align> = block["column_settings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|column| match column["align"].as_str() {
+            Some("center") => Align::Center,
+            Some("right") => Align::Right,
+            _ => Align::Left,
+        })
+        .collect();
+    table_markup(&align, &rows)
+}
+
+fn table_cell(cell: &Value) -> String {
+    match cell["type"].as_str() {
+        Some("rich_text") => rich_blocks(&cell["elements"], 0),
+        _ => match cell["text"].as_str() {
+            Some(text) => escape(text),
+            None if cell["value"].is_number() => cell["value"].to_string(),
+            None => String::new(),
+        },
+    }
 }
 
 /// Slack markup for the rich-text blocks in `blocks`, as the composer writes it.
@@ -292,5 +372,64 @@ mod tests {
         assert!(text.contains("*Heading*"));
         assert!(text.contains("```\n  a &lt; b\n    ...&lt;9 lines&gt;...\n```"));
         assert!(text.contains("*Details*\n\n```\n  legacy_code()\n```"));
+    }
+
+    fn dns_table() -> Value {
+        let bold = |text: &str| {
+            serde_json::json!({"type":"rich_text", "elements":[{"type":"rich_text_section",
+                "elements":[{"type":"text", "text":text, "style":{"bold":true}}]}]})
+        };
+        serde_json::json!({"type":"table",
+        "column_settings":[{}, {"align":"right"}],
+        "rows":[
+            [bold("Name"), bold("staging.example.test")],
+            [{"type":"raw_text", "text":"IP <v4>"}, {"type":"raw_number", "value":1250, "text":"1,250"}]
+        ]})
+    }
+
+    #[test]
+    fn tables_show_in_messages_and_shares_instead_of_slacks_placeholder() {
+        let placeholder = "This message contains interactive elements.";
+        let sent = serde_json::json!({
+            "ts": "10.0", "user": "U1", "text": placeholder, "blocks": [dns_table()]
+        });
+        let attached = serde_json::json!({
+            "ts": "11.0", "user": "U1", "text": placeholder,
+            "attachments": [{"fallback": placeholder, "blocks": [dns_table()]}]
+        });
+        let shared = serde_json::json!({
+            "ts": "12.0", "user": "U1", "text": "look", "attachments": [{
+                "is_share": true, "author_id": "U1", "text": placeholder,
+                "message_blocks": [{"message": {"blocks": [dns_table()]}}]
+            }]
+        });
+        let service = ChatService::new(Arc::new(DemoGateway::new()));
+        let display = |raw: &Value| service.display(&parse_message(raw).unwrap());
+        let shared = display(&shared).shares.remove(0).blocks;
+        for blocks in [display(&sent).blocks, display(&attached).blocks, shared] {
+            let [Block::Table(table)] = blocks.as_slice() else {
+                panic!("expected only a table: {blocks:?}");
+            };
+            assert_eq!(table.align, [Align::Left, Align::Right]);
+            assert_eq!(
+                crate::domain::message_text::plain_text(&blocks),
+                "Name\tstaging.example.test\nIP <v4>\t1,250"
+            );
+        }
+    }
+
+    #[test]
+    fn content_without_readable_text_is_named_but_a_useful_fallback_stays() {
+        let blocks = serde_json::json!([{"type":"divider"}, {"type":"task_card"}]);
+        let raw = |text: &str| serde_json::json!({"text": text, "blocks": blocks.clone()});
+        let named = unsupported_markup("task card");
+        assert_eq!(
+            message_text(&raw("This message contains interactive elements.")),
+            named
+        );
+        assert_eq!(message_text(&raw("")), named);
+        assert_eq!(message_text(&raw("Deploy finished")), "Deploy finished");
+        let share = serde_json::json!({"message_blocks": [{"message": {"blocks": blocks}}]});
+        assert_eq!(shared_text(&share), named);
     }
 }

@@ -1,7 +1,7 @@
 use eframe::egui::{self, RichText};
 
 use crate::application::emoji_catalog::{EmojiCatalog, EmojiGlyph};
-use crate::domain::message_text::{Block, Inline};
+use crate::domain::message_text::{Align, Block, Inline, Table};
 use crate::ui::images::ImageCache;
 use crate::ui::theme;
 
@@ -21,6 +21,8 @@ pub fn render_blocks(
             }
             Block::Quote(inlines) => render_quote(ui, inlines, emoji, images, offscreen_selection),
             Block::Code(code) => render_code(ui, code, offscreen_selection),
+            Block::Table(table) => render_table(ui, table, emoji, images, offscreen_selection),
+            Block::Unsupported(kind) => render_unsupported(ui, kind, offscreen_selection),
         };
     }
     selecting
@@ -369,6 +371,12 @@ pub fn render_detail_blocks(
                 selecting |= render_quote(ui, inlines, emoji, images, Some(&offscreen_ui));
             }
             Block::Code(code) => selecting |= render_code(ui, code, Some(&offscreen_ui)),
+            Block::Table(table) => {
+                selecting |= render_table(ui, table, emoji, images, Some(&offscreen_ui));
+            }
+            Block::Unsupported(kind) => {
+                selecting |= render_unsupported(ui, kind, Some(&offscreen_ui));
+            }
         }
     }
     selecting
@@ -514,6 +522,138 @@ fn render_code(ui: &mut egui::Ui, code: &str, offscreen_selection: Option<&egui:
         .inner
 }
 
+fn render_unsupported(
+    ui: &mut egui::Ui,
+    kind: &str,
+    offscreen_selection: Option<&egui::Ui>,
+) -> bool {
+    selectable_label(
+        ui,
+        egui::Label::new(
+            RichText::new(format!("Unsupported content ({kind})"))
+                .italics()
+                .color(theme::TEXT_MUTED),
+        ),
+        offscreen_selection,
+    )
+    .dragged_by(egui::PointerButton::Primary)
+}
+
+fn render_table(
+    ui: &mut egui::Ui,
+    table: &Table,
+    emoji: &EmojiCatalog,
+    images: &mut ImageCache,
+    offscreen_selection: Option<&egui::Ui>,
+) -> bool {
+    let metrics = TextMetrics {
+        size: 13.5,
+        line_height: 18.0,
+    };
+    // The width each cell takes on one line decides how columns share the room.
+    let natural: Vec<Vec<f32>> = table
+        .rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|cell| {
+                    let mut job = paragraph(ui, cell, emoji, metrics).job;
+                    job.wrap.max_width = f32::INFINITY;
+                    ui.fonts_mut(|fonts| fonts.layout_job(job)).size().x.ceil() + 1.0
+                })
+                .collect()
+        })
+        .collect();
+    let mut columns = vec![0.0_f32; natural.iter().map(Vec::len).max().unwrap_or(0)];
+    for row in &natural {
+        for (column, width) in columns.iter_mut().zip(row) {
+            *column = column.max(*width);
+        }
+    }
+    if columns.is_empty() {
+        return false;
+    }
+    let padding = 2.0 * CELL_PADDING.x * columns.len() as f32;
+    fit_columns(&mut columns, ui.available_width() - padding);
+    let width = columns.iter().sum::<f32>() + padding;
+    let id = ui.next_auto_id();
+    // Too many columns to read when squeezed scroll sideways instead.
+    egui::ScrollArea::horizontal()
+        .id_salt(id)
+        .show(ui, |ui| {
+            let origin = ui.cursor().min;
+            let mut selecting = false;
+            let mut top = origin.y;
+            let mut lines = Vec::new();
+            for (row_index, row) in table.rows.iter().enumerate() {
+                let mut left = origin.x;
+                let mut bottom = top + CELL_PADDING.y + metrics.line_height;
+                for (index, cell) in row.iter().enumerate() {
+                    let room = (columns[index] - natural[row_index][index]).max(0.0);
+                    let indent = match table.align.get(index).copied().unwrap_or_default() {
+                        Align::Left => 0.0,
+                        Align::Center => room / 2.0,
+                        Align::Right => room,
+                    };
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(left + indent, top) + CELL_PADDING,
+                        egui::vec2(columns[index] - indent, f32::INFINITY),
+                    );
+                    let mut cell_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt((row_index, index))
+                            .max_rect(rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    if !cell.is_empty() {
+                        selecting |= render_paragraph(
+                            &mut cell_ui,
+                            cell,
+                            emoji,
+                            images,
+                            metrics,
+                            offscreen_selection,
+                        );
+                        bottom = bottom.max(cell_ui.min_rect().bottom());
+                    }
+                    left += columns[index] + 2.0 * CELL_PADDING.x;
+                }
+                top = bottom + CELL_PADDING.y;
+                lines.push(top);
+            }
+            let rect = egui::Rect::from_min_max(origin, egui::pos2(origin.x + width, top));
+            let stroke = egui::Stroke::new(1.0, theme::BORDER);
+            lines.pop();
+            for y in lines {
+                ui.painter().hline(rect.x_range(), y, stroke);
+            }
+            let mut x = origin.x;
+            for column in &columns[..columns.len() - 1] {
+                x += column + 2.0 * CELL_PADDING.x;
+                ui.painter().vline(x, rect.y_range(), stroke);
+            }
+            ui.painter()
+                .rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
+            ui.advance_cursor_after_rect(rect);
+            selecting
+        })
+        .inner
+}
+
+/// Narrow the widest columns until all fit; short ones keep their full width.
+fn fit_columns(columns: &mut [f32], available: f32) {
+    let mut order: Vec<usize> = (0..columns.len()).collect();
+    order.sort_by(|a, b| columns[*a].total_cmp(&columns[*b]));
+    let mut left = available;
+    for (done, index) in order.iter().enumerate() {
+        let share = (left / (columns.len() - done) as f32).max(MIN_COLUMN_WIDTH);
+        columns[*index] = columns[*index].min(share);
+        left -= columns[*index];
+    }
+}
+
+const CELL_PADDING: egui::Vec2 = egui::vec2(10.0, 6.0);
+const MIN_COLUMN_WIDTH: f32 = 72.0;
 const LARGE_EMOJI_SIZE: f32 = 32.0;
 const QUOTE_BAR_WIDTH: f32 = 3.0;
 
@@ -530,6 +670,76 @@ mod tests {
             text: value.into(),
             style: Default::default(),
         }
+    }
+
+    /// Each text a table draws, and the space it takes, in a pane this wide.
+    fn drawn_table(width: f32, rows: &[&[&str]]) -> (Vec<(String, egui::Rect)>, egui::Rect) {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let service = Arc::new(ChatService::new(Arc::new(DemoGateway::new())));
+        let emoji = service.load_workspace().unwrap().emoji;
+        let mut images = ImageCache::new(service, ctx.clone());
+        let blocks = [Block::Table(Table {
+            align: vec![],
+            rows: rows
+                .iter()
+                .map(|row| row.iter().map(|cell| vec![text(cell)]).collect())
+                .collect(),
+        })];
+        let mut space = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut pane = ui.new_child(egui::UiBuilder::new().max_rect(
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 2000.0)),
+            ));
+            render_blocks(&mut pane, &blocks, &emoji, &mut images, None);
+            space = pane.min_rect();
+        });
+        output.textures_delta.clear();
+        let texts = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    text.galley.rect.translate(text.pos.to_vec2()),
+                )),
+                _ => None,
+            })
+            .collect();
+        (texts, space)
+    }
+
+    #[test]
+    fn table_cells_line_up_and_wrap_in_narrow_panes_without_overlapping() {
+        let long = "a long description that has to wrap in a narrow thread pane";
+        let rows: [&[&str]; 3] = [&["Name", "Value"], &["IP", long], &["Port", "443"]];
+        for width in [900.0, 260.0] {
+            let (texts, space) = drawn_table(width, &rows);
+            let rect = |wanted: &str| texts.iter().find(|(text, _)| text == wanted).unwrap().1;
+            assert_eq!(texts.len(), 6);
+            assert!((rect("Value").left() - rect(long).left()).abs() < 1.0);
+            assert!((rect("Name").left() - rect("Port").left()).abs() < 1.0);
+            assert!((rect("IP").top() - rect(long).top()).abs() < 1.0);
+            assert!(rect(long).left() > rect("Name").right());
+            assert!(rect("443").top() > rect(long).bottom());
+            assert!(rect(long).right() <= width, "{width}: {:?}", rect(long));
+            assert_eq!(rect(long).height() > 30.0, width < 300.0, "wraps");
+            assert!(space.bottom() >= rect("443").bottom(), "{space:?}");
+            assert!(space.width() <= width + 1.0, "{space:?}");
+        }
+    }
+
+    #[test]
+    fn wide_columns_give_way_to_short_ones_and_never_vanish() {
+        let mut columns = [30.0, 500.0, 300.0];
+        fit_columns(&mut columns, 430.0);
+        assert_eq!(columns, [30.0, 200.0, 200.0]);
+        let mut roomy = [30.0, 100.0];
+        fit_columns(&mut roomy, 430.0);
+        assert_eq!(roomy, [30.0, 100.0]);
+        let mut crowded = [200.0; 10];
+        fit_columns(&mut crowded, 300.0);
+        assert_eq!(crowded, [MIN_COLUMN_WIDTH; 10]);
     }
 
     #[test]

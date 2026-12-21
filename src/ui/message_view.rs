@@ -4,6 +4,7 @@ use eframe::egui::{self, RichText};
 use super::outbox::{Delivery, Outbox};
 use crate::application::chat_service::{DisplayMessage, DisplayShare};
 use crate::application::emoji_catalog::{EmojiCatalog, EmojiGlyph};
+use crate::domain::message_text::{Block, is_structured};
 use crate::domain::model::{Attachment, Reaction, ts_seconds};
 use crate::ui::images::ImageCache;
 use crate::ui::rich_text::render_blocks;
@@ -42,6 +43,12 @@ pub enum MessageAction {
     /// Open a shared message where it was posted: the thread it starts or belongs to.
     OpenShare {
         conversation_id: String,
+        ts: String,
+    },
+    /// Open a message in Slack itself, for content the app cannot show.
+    OpenInSlack {
+        /// `None` for the conversation being shown.
+        conversation_id: Option<String>,
         ts: String,
     },
     /// Go to the channel a shared message was posted in, and its thread.
@@ -411,6 +418,15 @@ fn message_row(
                                 folded_blocks(ui, message, context, offscreen, toolbar_hover.folds);
                             fade = folded_fade;
                             selecting |= body_selecting;
+                            if confirmed
+                                && has_unsupported(&message.blocks)
+                                && ui.link("Open in Slack").clicked()
+                            {
+                                action = Some(MessageAction::OpenInSlack {
+                                    conversation_id: None,
+                                    ts: message.ts.clone(),
+                                });
+                            }
                         }
                     }
                     for share in &message.shares {
@@ -737,10 +753,17 @@ fn toolbar_width(message: &DisplayMessage, context: &MessageContext<'_>) -> f32 
 /// Only the author's own messages, once Slack has them, and not while editing.
 fn can_edit(message: &DisplayMessage, context: &MessageContext<'_>) -> bool {
     can_delete(message, context)
+        && !is_structured(&message.blocks)
         && context
             .edit
             .as_ref()
             .is_none_or(|edit| edit.ts != message.ts)
+}
+
+fn has_unsupported(blocks: &[Block]) -> bool {
+    blocks
+        .iter()
+        .any(|block| matches!(block, Block::Unsupported(_)))
 }
 
 fn edit_box(
@@ -937,6 +960,17 @@ fn shared_card(
                     context.images,
                     Some(offscreen),
                 );
+            if has_unsupported(&share.blocks)
+                && let (Some(id), Some(ts)) = (&share.channel_id, &share.ts)
+            {
+                files_top.get_or_insert(ui.cursor().top());
+                if ui.link("Open in Slack").clicked() {
+                    file_action = Some(MessageAction::OpenInSlack {
+                        conversation_id: Some(id.clone()),
+                        ts: ts.clone(),
+                    });
+                }
+            }
             for attachment in &share.attachments {
                 ui.add_space(4.0);
                 files_top.get_or_insert(ui.cursor().top());

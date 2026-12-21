@@ -3,6 +3,25 @@ pub enum Block {
     Paragraph(Vec<Inline>),
     Quote(Vec<Inline>),
     Code(String),
+    Table(Table),
+    /// Slack content of this kind, which the app cannot show.
+    Unsupported(String),
+}
+
+/// The first row is the header; its text is bold.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Table {
+    /// Per column; missing ones are left-aligned.
+    pub align: Vec<Align>,
+    pub rows: Vec<Vec<Vec<Inline>>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum Align {
+    #[default]
+    Left,
+    Center,
+    Right,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -40,6 +59,28 @@ pub trait NameLookup {
 
 pub fn parse_message_text(raw: &str, names: &dyn NameLookup) -> Vec<Block> {
     let mut blocks = Vec::new();
+    // Cut structured blocks out first: their cells may hold code fences.
+    let mut rest = raw;
+    while let Some(start) = rest.find([TABLE_START, UNSUPPORTED_START]) {
+        let is_table = rest[start..].starts_with(TABLE_START);
+        let inner = &rest[start + TABLE_START.len_utf8()..];
+        let Some(end) = inner.find(STRUCTURE_END) else {
+            break;
+        };
+        parse_text(&mut blocks, &rest[..start], names);
+        let body = &inner[..end];
+        blocks.push(if is_table {
+            Block::Table(parse_table(body, names))
+        } else {
+            Block::Unsupported(body.to_owned())
+        });
+        rest = &inner[end + STRUCTURE_END.len_utf8()..];
+    }
+    parse_text(&mut blocks, rest, names);
+    blocks
+}
+
+fn parse_text(blocks: &mut Vec<Block>, raw: &str, names: &dyn NameLookup) {
     for (index, chunk) in raw.split(CODE_FENCE).enumerate() {
         if index % 2 == 1 {
             let code = unescape(chunk.trim_matches('\n'));
@@ -48,7 +89,112 @@ pub fn parse_message_text(raw: &str, names: &dyn NameLookup) -> Vec<Block> {
             blocks.extend(parse_prose(chunk, names));
         }
     }
+}
+
+/// A table as message text; each cell holds Slack markup.
+pub fn table_markup(align: &[Align], rows: &[Vec<String>]) -> String {
+    let mut markup = String::from(TABLE_START);
+    markup.extend(align.iter().map(|align| match align {
+        Align::Left => 'l',
+        Align::Center => 'c',
+        Align::Right => 'r',
+    }));
+    for row in rows {
+        markup.push(ROW_START);
+        for cell in row {
+            markup.push(CELL_START);
+            markup.push_str(cell);
+        }
+    }
+    markup.push(STRUCTURE_END);
+    markup
+}
+
+/// Stands in for Slack content of a kind the app cannot show.
+pub fn unsupported_markup(kind: &str) -> String {
+    format!("{UNSUPPORTED_START}{kind}{STRUCTURE_END}")
+}
+
+/// Whether the blocks hold more than text, which editing as text would destroy.
+pub fn is_structured(blocks: &[Block]) -> bool {
     blocks
+        .iter()
+        .any(|block| matches!(block, Block::Table(_) | Block::Unsupported(_)))
+}
+
+fn parse_table(body: &str, names: &dyn NameLookup) -> Table {
+    let mut parts = body.split(ROW_START);
+    let align = parts
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .map(|c| match c {
+            'c' => Align::Center,
+            'r' => Align::Right,
+            _ => Align::Left,
+        })
+        .collect();
+    let rows = parts
+        .enumerate()
+        .map(|(row, cells)| {
+            cells
+                .split(CELL_START)
+                .skip(1)
+                .map(|cell| parse_cell(cell, row == 0, names))
+                .collect()
+        })
+        .collect();
+    Table { align, rows }
+}
+
+/// A cell is one run of text; paragraphs, quotes and code become its lines.
+fn parse_cell(raw: &str, header: bool, names: &dyn NameLookup) -> Vec<Inline> {
+    let mut blocks = Vec::new();
+    parse_text(&mut blocks, raw, names);
+    let mut inlines = Vec::new();
+    for block in blocks {
+        if !inlines.is_empty() {
+            inlines.push(Inline::Text {
+                text: "\n".into(),
+                style: TextStyle::default(),
+            });
+        }
+        match block {
+            Block::Paragraph(line) | Block::Quote(line) => inlines.extend(line),
+            Block::Code(text) => inlines.push(Inline::Text {
+                text,
+                style: TextStyle {
+                    code: true,
+                    ..TextStyle::default()
+                },
+            }),
+            Block::Table(_) | Block::Unsupported(_) => {}
+        }
+    }
+    if header {
+        for inline in &mut inlines {
+            if let Inline::Text { style, .. } | Inline::Link { style, .. } = inline {
+                style.bold = true;
+            }
+        }
+    }
+    inlines
+}
+
+/// Rows as lines and cells separated by tabs, which spreadsheets accept.
+fn table_text(table: &Table, inline: impl Fn(&Inline) -> String) -> String {
+    let rows = table.rows.iter().map(|row| {
+        let cells = row.iter().map(|cell| {
+            let text: String = cell.iter().map(&inline).collect();
+            text.replace('\n', " ")
+        });
+        cells.collect::<Vec<_>>().join("\t")
+    });
+    rows.collect::<Vec<_>>().join("\n")
+}
+
+fn unsupported_text(kind: &str) -> String {
+    format!("Unsupported content ({kind})")
 }
 
 pub fn plain_text(blocks: &[Block]) -> String {
@@ -59,6 +205,8 @@ pub fn plain_text(blocks: &[Block]) -> String {
                 inlines.iter().map(inline_text).collect::<String>()
             }
             Block::Code(code) => code.clone(),
+            Block::Table(table) => table_text(table, inline_text),
+            Block::Unsupported(kind) => unsupported_text(kind),
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -69,20 +217,25 @@ pub fn clipboard_text(blocks: &[Block]) -> String {
     blocks
         .iter()
         .map(|block| match block {
-            Block::Paragraph(inlines) | Block::Quote(inlines) => inlines
-                .iter()
-                .map(|inline| match inline {
-                    Inline::Link { label, url, .. } if label != url => format!("{label} ({url})"),
-                    Inline::Emoji(name) => emojis::get_by_shortcode(name)
-                        .map(|emoji| emoji.as_str().to_owned())
-                        .unwrap_or_else(|| format!(":{name}:")),
-                    _ => inline_text(inline),
-                })
-                .collect::<String>(),
+            Block::Paragraph(inlines) | Block::Quote(inlines) => {
+                inlines.iter().map(clipboard_inline).collect::<String>()
+            }
             Block::Code(code) => code.clone(),
+            Block::Table(table) => table_text(table, clipboard_inline),
+            Block::Unsupported(kind) => unsupported_text(kind),
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn clipboard_inline(inline: &Inline) -> String {
+    match inline {
+        Inline::Link { label, url, .. } if label != url => format!("{label} ({url})"),
+        Inline::Emoji(name) => emojis::get_by_shortcode(name)
+            .map(|emoji| emoji.as_str().to_owned())
+            .unwrap_or_else(|| format!(":{name}:")),
+        _ => inline_text(inline),
+    }
 }
 
 pub fn mentions_user(raw: &str, user_id: &str) -> bool {
@@ -567,6 +720,12 @@ fn unescape(text: &str) -> String {
 
 /// Supplementary Private Use Area: never sent in real messages.
 const PLACEHOLDER_BASE: u32 = 0xF0000;
+/// Private-use characters framing content that Slack's markup cannot express.
+const TABLE_START: char = '\u{100000}';
+const UNSUPPORTED_START: char = '\u{100001}';
+const ROW_START: char = '\u{100002}';
+const CELL_START: char = '\u{100003}';
+const STRUCTURE_END: char = '\u{100004}';
 const CODE_FENCE: &str = "```";
 const ESCAPED_QUOTE: &str = "&gt;";
 const MAILTO: &str = "mailto:";

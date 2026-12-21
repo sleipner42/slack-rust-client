@@ -197,6 +197,8 @@ enum UiEvent {
     },
     MarkedUnread(String, Result<(), SlackError>),
     Reminded(&'static str, Result<(), SlackError>),
+    /// The link of a message to open in Slack itself.
+    SlackLink(Result<String, SlackError>),
     Deleted {
         conversation_id: String,
         removal: Removal,
@@ -1977,6 +1979,13 @@ impl ChatApp {
             MessageAction::Remind { ts, due, label } => self.spawn(move |service| {
                 UiEvent::Reminded(label, service.remind_about(&conversation_id, &ts, due))
             }),
+            MessageAction::OpenInSlack {
+                conversation_id: source,
+                ts,
+            } => self.spawn(move |service| {
+                let conversation_id = source.unwrap_or(conversation_id);
+                UiEvent::SlackLink(service.permalink(&conversation_id, &ts))
+            }),
             MessageAction::DeleteFile(attachment) => {
                 if let Some(id) = attachment.file_id {
                     self.deleting = Some(DeleteDialog::new(
@@ -2142,6 +2151,9 @@ impl ChatApp {
         else {
             return;
         };
+        if crate::domain::message_text::is_structured(&message.blocks) {
+            return;
+        }
         let text = if message.text.is_empty() {
             // Rows cached before source text was stored; refreshed rows have it.
             crate::domain::message_text::plain_text(&message.blocks)
@@ -2506,6 +2518,10 @@ impl ChatApp {
                 UiEvent::Reminded(label, result) => match result {
                     Ok(()) => notify(&format!("Reminder set: {label}")),
                     Err(error) => notify(&format!("Could not set the reminder: {error}")),
+                },
+                UiEvent::SlackLink(result) => match result {
+                    Ok(url) => self.ctx.open_url(egui::OpenUrl::new_tab(url)),
+                    Err(error) => notify(&format!("Could not open the message: {error}")),
                 },
                 UiEvent::ImageCopied(result) => match result {
                     Ok(image) => {

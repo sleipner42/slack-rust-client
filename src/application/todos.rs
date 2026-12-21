@@ -26,6 +26,9 @@ pub fn preview_lines(message: &DisplayMessage) -> (String, String) {
         .iter()
         .map(|block| match block {
             Block::Code(text) => text.clone(),
+            Block::Table(_) | Block::Unsupported(_) => {
+                crate::domain::message_text::plain_text(std::slice::from_ref(block))
+            }
             Block::Paragraph(inlines) | Block::Quote(inlines) => inlines
                 .iter()
                 .map(|inline| match inline {
