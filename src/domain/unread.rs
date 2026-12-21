@@ -1,4 +1,3 @@
-use crate::domain::message_text::mentions_user;
 use crate::domain::model::{Author, Message, ReadState, ts_seconds};
 
 pub fn record_incoming(
@@ -20,7 +19,7 @@ pub fn record_incoming(
         return;
     }
     state.has_unreads = true;
-    if is_direct || mentions_user(&message.text, self_user_id) {
+    if is_direct || message.mentions(self_user_id) {
         state.mention_count += 1;
     }
 }
@@ -81,6 +80,8 @@ mod tests {
             reactions: Vec::new(),
             attachments: Vec::new(),
             shares: Vec::new(),
+            cards: Vec::new(),
+            extras: Default::default(),
             edited: false,
             huddle: None,
         }

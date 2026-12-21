@@ -2,73 +2,279 @@
 use serde_json::Value;
 
 use crate::domain::message_text::{Align, table_markup, unsupported_markup};
+use crate::domain::model::{Attachment, Card, Extras, MessageButton};
 
-pub fn message_text(message: &Value) -> String {
-    let blocks = block_text(&message["blocks"]);
-    let text = message["text"].as_str().unwrap_or("");
-    let placeholder = blocks.is_empty() && is_placeholder(text);
-    let primary = if !blocks.is_empty() {
-        blocks
-    } else if placeholder {
-        String::new()
-    } else {
-        text.to_owned()
-    };
-    let mut parts = vec![primary];
-    for attachment in message["attachments"].as_array().into_iter().flatten() {
-        // URL unfurls already have their own preview; don't repeat the linked page.
+/// Slack draws a picture beside a section this small.
+const ACCESSORY_SIZE: u32 = 88;
+
+/// What a message or attachment shows, gathered from its blocks.
+#[derive(Default)]
+pub struct Content {
+    /// Slack markup.
+    pub text: String,
+    pub attachments: Vec<Attachment>,
+    pub extras: Extras,
+}
+
+impl Content {
+    fn read(blocks: &Value) -> (Self, Option<String>) {
+        let mut content = Self {
+            text: block_text(blocks),
+            ..Self::default()
+        };
+        let mut missing = None;
+        for block in blocks.as_array().into_iter().flatten() {
+            let kind = block["type"].as_str().unwrap_or("content");
+            let shown = match kind {
+                "divider" | "header" | "markdown" | "rich_text" | "context" => true,
+                "section" => {
+                    let accessory = &block["accessory"];
+                    match accessory["type"].as_str() {
+                        None => true,
+                        Some("image") => content.add_image(accessory, Some(ACCESSORY_SIZE)),
+                        Some(_) => content.add_control(accessory),
+                    }
+                }
+                "image" => content.add_image(block, None),
+                "actions" | "context_actions" => {
+                    let mut shown = true;
+                    for control in block["elements"].as_array().into_iter().flatten() {
+                        shown &= content.add_control(control);
+                    }
+                    shown
+                }
+                // Its title links to the page that plays it.
+                "video" => block["title_url"].is_string(),
+                _ => !block_text(&Value::Array(vec![block.clone()])).is_empty(),
+            };
+            if !shown {
+                missing.get_or_insert_with(|| kind.replace('_', " "));
+            }
+        }
+        (content, missing)
+    }
+
+    /// Use Slack's plain text where the blocks have none, and name what is
+    /// missing when there is nothing to show at all.
+    fn settle(mut self, missing: Option<String>, fallback: &str, has_more: bool) -> Self {
+        let placeholder = is_placeholder(fallback);
+        self.extras.partial = missing.is_some();
+        if !self.text.is_empty() {
+            return self;
+        }
+        let has_more = has_more || !self.attachments.is_empty() || !self.extras.buttons.is_empty();
+        if !placeholder && !fallback.is_empty() {
+            self.text = fallback.to_owned();
+        } else if !has_more {
+            match missing {
+                Some(kind) => {
+                    self.text = unsupported_markup(&kind);
+                    self.extras.partial = false;
+                }
+                None => self.text = fallback.to_owned(),
+            }
+        }
+        self
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.attachments.is_empty() && self.extras == Extras::default()
+    }
+
+    fn add_image(&mut self, image: &Value, size: Option<u32>) -> bool {
+        let file = &image["slack_file"];
+        let url = image["image_url"].as_str().or(file["url"].as_str());
+        let file_id = file["id"].as_str();
+        if url.is_none() && file_id.is_none() {
+            return false;
+        }
+        let name = image["title"]["text"]
+            .as_str()
+            .or(image["alt_text"].as_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or("image");
+        let side = |key: &str| size.or(image[key].as_u64().map(|side| side as u32));
+        self.attachments.push(Attachment {
+            file_id: file_id.map(str::to_owned),
+            name: name.to_owned(),
+            preview_url: url.map(str::to_owned),
+            full_url: url.map(str::to_owned),
+            permalink: None,
+            width: side("image_width"),
+            height: side("image_height"),
+            preview_pending: false,
+            video: false,
+            document: None,
+        });
+        true
+    }
+
+    fn add_control(&mut self, control: &Value) -> bool {
+        let label = |value: &Value| {
+            let text = value["text"]
+                .as_str()
+                .or(value.as_str())
+                .filter(|text| !text.trim().is_empty());
+            text.map(str::to_owned)
+        };
+        if control["type"] == "feedback_buttons" {
+            for key in ["positive_button", "negative_button"] {
+                if let Some(label) = label(&control[key]["text"]) {
+                    self.extras.buttons.push(MessageButton { label, url: None });
+                }
+            }
+            return true;
+        }
+        let name = match control["type"].as_str().unwrap_or("") {
+            "overflow" => "More",
+            "datepicker" | "datetimepicker" => "Pick a date",
+            "timepicker" => "Pick a time",
+            "checkboxes" | "radio_buttons" => "Choose",
+            kind if kind.ends_with("_select") => "Choose",
+            // Buttons say what they do; legacy ones are called "button" too.
+            _ => "",
+        };
+        let label = label(&control["text"])
+            .or(label(&control["placeholder"]))
+            .or((!name.is_empty()).then(|| name.to_owned()));
+        let Some(label) = label else {
+            return false;
+        };
+        let url = control["url"]
+            .as_str()
+            .filter(|url| url.starts_with("https://") || url.starts_with("http://"));
+        self.extras.buttons.push(MessageButton {
+            label,
+            url: url.map(str::to_owned),
+        });
+        true
+    }
+}
+
+pub fn message_content(message: &Value) -> Content {
+    let (mut content, missing) = Content::read(&message["blocks"]);
+    for attachment in attachments(message).filter(|attachment| is_bare_table(attachment)) {
+        if !content.text.is_empty() {
+            content.text.push_str("\n\n");
+        }
+        content.text.push_str(&block_text(&attachment["blocks"]));
+    }
+    let has_more = ["files", "attachments"].iter().any(|key| {
+        message[*key]
+            .as_array()
+            .is_some_and(|list| !list.is_empty())
+    });
+    content.settle(missing, message["text"].as_str().unwrap_or(""), has_more)
+}
+
+/// What apps attached to the message, and previews of the links in it.
+pub fn message_cards(message: &Value, own_text: &str) -> Vec<Card> {
+    attachments(message)
         // Shared messages are shown as their own quoted card.
-        if attachment["is_app_unfurl"].as_bool() == Some(true) || is_shared_message(attachment) {
-            continue;
-        }
-        let mut detail = Vec::new();
-        if let Some(pretext) = attachment["pretext"].as_str() {
-            detail.push(pretext.to_owned());
-        }
-        if let Some(title) = attachment["title"].as_str() {
-            detail.push(match attachment["title_link"].as_str() {
-                Some(url) => format!("*<{url}|{title}>*"),
-                None => format!("*{title}*"),
-            });
-        }
-        let blocks = block_text(&attachment["blocks"]);
-        if !blocks.is_empty() {
-            detail.push(blocks);
-        } else if let Some(text) = attachment["text"].as_str() {
-            detail.push(text.to_owned());
-        }
-        for field in attachment["fields"].as_array().into_iter().flatten() {
-            let title = field["title"].as_str().unwrap_or("");
-            let value = field["value"].as_str().unwrap_or("");
-            detail.push(if title.is_empty() {
-                value.into()
-            } else {
-                format!("*{title}*\n{value}")
-            });
-        }
-        if detail.is_empty()
-            && parts.iter().all(String::is_empty)
-            && let Some(fallback) = attachment["fallback"].as_str()
-        {
-            detail.push(fallback.to_owned());
-        }
-        let detail = detail.join("\n\n");
-        if !detail.is_empty() && !parts.iter().any(|part| part == &detail) {
-            parts.push(detail);
-        }
-    }
-    parts.retain(|part| !part.is_empty());
-    // Say what is missing when nothing in the message can be shown.
-    let bare = ["files", "attachments"]
+        .filter(|attachment| !is_shared_message(attachment) && !is_bare_table(attachment))
+        .filter_map(|attachment| card(attachment, own_text))
+        .collect()
+}
+
+fn attachments(message: &Value) -> impl Iterator<Item = &Value> {
+    message["attachments"].as_array().into_iter().flatten()
+}
+
+/// A table alone in an attachment is part of the message itself.
+fn is_bare_table(attachment: &Value) -> bool {
+    attachment["blocks"].as_array().is_some_and(|blocks| {
+        !blocks.is_empty() && blocks.iter().all(|block| block["type"] == "table")
+    }) && ["title", "text", "pretext", "author_name", "from_url"]
         .iter()
-        .all(|key| message[*key].as_array().is_none_or(Vec::is_empty));
-    if parts.is_empty() && (placeholder || bare) {
-        match unsupported_kind(&message["blocks"]) {
-            Some(kind) => parts.push(unsupported_markup(&kind)),
-            None => parts.push(text.to_owned()),
-        }
+        .all(|key| {
+            attachment[*key]
+                .as_str()
+                .is_none_or(is_placeholder_or_empty)
+        })
+}
+
+fn card(attachment: &Value, own_text: &str) -> Option<Card> {
+    let filled = |key: &str| attachment[key].as_str().filter(|text| !text.is_empty());
+    let (mut content, missing) = Content::read(&attachment["blocks"]);
+    let mut detail = Vec::new();
+    if let Some(pretext) = filled("pretext") {
+        detail.push(pretext.to_owned());
     }
-    parts.join("\n\n")
+    if let Some(title) = filled("title") {
+        detail.push(match filled("title_link") {
+            Some(url) => format!("*<{url}|{title}>*"),
+            None => format!("*{title}*"),
+        });
+    }
+    if !content.text.is_empty() {
+        detail.push(std::mem::take(&mut content.text));
+    } else if let Some(text) = filled("text") {
+        detail.push(text.to_owned());
+    }
+    for field in attachment["fields"].as_array().into_iter().flatten() {
+        let title = field["title"].as_str().unwrap_or("");
+        let value = field["value"].as_str().unwrap_or("");
+        detail.push(if title.is_empty() {
+            value.into()
+        } else {
+            format!("*{title}*\n{value}")
+        });
+    }
+    content.text = detail.join("\n\n");
+    if content.text == own_text {
+        content.text.clear();
+    }
+    for control in attachment["actions"].as_array().into_iter().flatten() {
+        content.add_control(control);
+    }
+    if filled("image_url").is_some() || filled("thumb_url").is_some() {
+        content
+            .attachments
+            .push(super::slack_parsing::parse_attachment(attachment));
+    }
+    // The fallback only repeats what the message says when it has text itself.
+    let fallback = filled("fallback").filter(|_| own_text.is_empty());
+    let content = content.settle(missing, fallback.unwrap_or(""), !own_text.is_empty());
+    if content.is_empty() {
+        return None;
+    }
+    let url = filled("from_url").or(filled("original_url"));
+    let mut source: Vec<&str> = ["service_name", "author_name"]
+        .into_iter()
+        .filter_map(filled)
+        .collect();
+    source.dedup();
+    if source.is_empty() {
+        source.extend(url.and_then(host));
+    }
+    Some(Card {
+        link_preview: url.is_some() || attachment["is_app_unfurl"].as_bool() == Some(true),
+        color: filled("color").and_then(color),
+        source: (!source.is_empty()).then(|| source.join(" · ")),
+        text: content.text,
+        footer: filled("footer").map(str::to_owned),
+        attachments: content.attachments,
+        extras: content.extras,
+    })
+}
+
+fn host(url: &str) -> Option<&str> {
+    let host = url.split_once("://")?.1.split(['/', '?', '#']).next()?;
+    Some(host.strip_prefix("www.").unwrap_or(host)).filter(|host| !host.is_empty())
+}
+
+fn color(name: &str) -> Option<[u8; 3]> {
+    let hex = match name {
+        "good" => "2eb886",
+        "warning" => "daa038",
+        "danger" => "a30200",
+        hex => hex.trim_start_matches('#'),
+    };
+    let value = u32::from_str_radix(hex, 16)
+        .ok()
+        .filter(|_| hex.len() == 6)?;
+    let [_, red, green, blue] = value.to_be_bytes();
+    Some([red, green, blue])
 }
 
 /// Slack's own stand-ins for content it does not describe in text.
@@ -79,19 +285,8 @@ fn is_placeholder(text: &str) -> bool {
     )
 }
 
-/// The kind of the first block that [`block_text`] cannot show.
-fn unsupported_kind(blocks: &Value) -> Option<String> {
-    blocks
-        .as_array()?
-        .iter()
-        .filter(|block| {
-            !matches!(
-                block["type"].as_str(),
-                Some("divider" | "header" | "section" | "markdown" | "rich_text" | "context")
-            )
-        })
-        .find_map(|block| block["type"].as_str())
-        .map(|kind| kind.replace('_', " "))
+fn is_placeholder_or_empty(text: &str) -> bool {
+    text.is_empty() || is_placeholder(text)
 }
 
 pub fn is_shared_message(attachment: &Value) -> bool {
@@ -100,30 +295,25 @@ pub fn is_shared_message(attachment: &Value) -> bool {
         || attachment["message_blocks"].is_array()
 }
 
-/// The visible text of a shared message, preferring its original blocks.
-pub fn shared_text(attachment: &Value) -> String {
-    let originals = || {
-        attachment["message_blocks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|entry| &entry["message"]["blocks"])
-    };
-    let blocks = originals()
-        .map(block_text)
-        .filter(|text| !text.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if !blocks.is_empty() {
-        return blocks;
-    }
-    let text = attachment["text"].as_str().unwrap_or("");
-    if (text.is_empty() || is_placeholder(text))
-        && let Some(kind) = originals().find_map(unsupported_kind)
-    {
-        return unsupported_markup(&kind);
-    }
-    text.to_owned()
+/// A shared message, preferring its original blocks.
+pub fn shared_content(attachment: &Value) -> Content {
+    let blocks = attachment["message_blocks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry["message"]["blocks"].as_array())
+        .flatten()
+        .cloned()
+        .collect();
+    let (content, missing) = Content::read(&Value::Array(blocks));
+    let has_files = attachment["files"]
+        .as_array()
+        .is_some_and(|f| !f.is_empty());
+    content.settle(
+        missing,
+        attachment["text"].as_str().unwrap_or(""),
+        has_files,
+    )
 }
 
 fn block_text(blocks: &Value) -> String {
@@ -152,6 +342,17 @@ fn block_text(blocks: &Value) -> String {
                 "markdown" => block["text"].as_str().unwrap_or("").into(),
                 "rich_text" => rich_blocks(&block["elements"], 0),
                 "table" | "data_table" => table(block),
+                "video" => {
+                    let title = text_object(&block["title"]);
+                    let title = match block["title_url"].as_str() {
+                        Some(url) => format!("*<{url}|{title}>*"),
+                        None => format!("*{title}*"),
+                    };
+                    [title, text_object(&block["description"])]
+                        .join("\n")
+                        .trim()
+                        .to_owned()
+                }
                 "context" => block["elements"]
                     .as_array()
                     .into_iter()
@@ -317,7 +518,23 @@ fn rich_inlines(elements: &Value, code: bool) -> String {
                 ),
                 "broadcast" => format!("<!{}>", element["range"].as_str().unwrap_or("here")),
                 "emoji" => format!(":{}:", element["name"].as_str().unwrap_or("")),
-                _ => String::new(),
+                "date" => format!(
+                    "<!date^{}^{}{}|{}>",
+                    element["timestamp"],
+                    escape(element["format"].as_str().unwrap_or("{ago}")),
+                    element["url"]
+                        .as_str()
+                        .map(|url| format!("^{}", escape(url)))
+                        .unwrap_or_default(),
+                    escape(element["fallback"].as_str().unwrap_or("")),
+                ),
+                "color" => escape(element["value"].as_str().unwrap_or("")),
+                _ => escape(
+                    element["text"]
+                        .as_str()
+                        .or(element["fallback"].as_str())
+                        .unwrap_or(""),
+                ),
             }
         })
         .collect()
@@ -368,10 +585,11 @@ mod tests {
             {"type":"rich_text_section", "elements":[{"type":"text", "text":"Heading", "style":{"bold":true}}]},
             {"type":"rich_text_preformatted", "elements":[{"type":"text", "text":"  a < b\n    ...<9 lines>..."}]}
         ]}], "attachments":[{"title":"Details", "text":"```\n  legacy_code()\n```"}]});
-        let text = message_text(&raw);
+        let text = message_content(&raw).text;
         assert!(text.contains("*Heading*"));
         assert!(text.contains("```\n  a &lt; b\n    ...&lt;9 lines&gt;...\n```"));
-        assert!(text.contains("*Details*\n\n```\n  legacy_code()\n```"));
+        let cards = message_cards(&raw, &text);
+        assert_eq!(cards[0].text, "*Details*\n\n```\n  legacy_code()\n```");
     }
 
     fn dns_table() -> Value {
@@ -423,13 +641,90 @@ mod tests {
         let blocks = serde_json::json!([{"type":"divider"}, {"type":"task_card"}]);
         let raw = |text: &str| serde_json::json!({"text": text, "blocks": blocks.clone()});
         let named = unsupported_markup("task card");
+        let text = |raw: &Value| message_content(raw).text;
         assert_eq!(
-            message_text(&raw("This message contains interactive elements.")),
+            text(&raw("This message contains interactive elements.")),
             named
         );
-        assert_eq!(message_text(&raw("")), named);
-        assert_eq!(message_text(&raw("Deploy finished")), "Deploy finished");
+        assert_eq!(text(&raw("")), named);
+        let useful = message_content(&raw("Deploy finished"));
+        assert_eq!(useful.text, "Deploy finished");
+        assert!(useful.extras.partial, "says that something is missing");
         let share = serde_json::json!({"message_blocks": [{"message": {"blocks": blocks}}]});
-        assert_eq!(shared_text(&share), named);
+        assert_eq!(shared_content(&share).text, named);
+    }
+
+    #[test]
+    fn images_buttons_and_dates_from_apps_are_kept() {
+        let raw = serde_json::json!({"text": "fallback", "blocks": [
+            {"type":"section", "text":{"type":"mrkdwn", "text":"Deploy #482"},
+             "accessory":{"type":"button", "text":{"type":"plain_text", "text":"View logs"}, "url":"https://ci.test/482"}},
+            {"type":"image", "image_url":"https://ci.test/chart.png", "alt_text":"Latency", "image_width":800, "image_height":400},
+            {"type":"image", "slack_file":{"id":"F1"}, "alt_text":"In Slack"},
+            {"type":"rich_text", "elements":[{"type":"rich_text_section", "elements":[
+                {"type":"text", "text":"Started "},
+                {"type":"date", "timestamp":1797843949, "format":"{date_num}", "fallback":"today"}]}]},
+            {"type":"actions", "elements":[
+                {"type":"button", "text":{"type":"plain_text", "text":"Approve"}},
+                {"type":"button", "text":{"type":"plain_text", "text":"Odd"}, "url":"file:///etc/passwd"},
+                {"type":"static_select", "placeholder":{"type":"plain_text", "text":"Pick a region"}}]}
+        ]});
+        let content = message_content(&raw);
+        assert_eq!(
+            content.text,
+            "Deploy #482\n\nStarted <!date^1797843949^{date_num}|today>"
+        );
+        assert_eq!(content.attachments[0].name, "Latency");
+        assert_eq!(content.attachments[0].width, Some(800));
+        assert_eq!(content.attachments[1].file_id.as_deref(), Some("F1"));
+        let buttons: Vec<_> = content
+            .extras
+            .buttons
+            .iter()
+            .map(|button| (button.label.as_str(), button.url.as_deref()))
+            .collect();
+        assert_eq!(
+            buttons,
+            [
+                ("View logs", Some("https://ci.test/482")),
+                ("Approve", None),
+                ("Odd", None),
+                ("Pick a region", None)
+            ]
+        );
+        assert!(!content.extras.partial);
+    }
+
+    #[test]
+    fn link_previews_and_app_attachments_become_cards_apart_from_the_text() {
+        let raw = serde_json::json!({"ts": "1.0", "user": "U1", "text": "see <https://x.test/1>", "attachments": [
+            {"from_url":"https://x.test/1", "service_name":"X", "title":"A post", "title_link":"https://x.test/1",
+             "text":"Body", "image_url":"https://x.test/1.png", "footer":"Posted today"},
+            {"is_app_unfurl":true, "from_url":"https://www.tracker.test/7", "color":"#36a64f",
+             "blocks":[{"type":"section", "text":{"type":"mrkdwn", "text":"Issue 7 for <@U1>"}},
+                       {"type":"actions", "elements":[{"type":"button", "text":{"type":"plain_text", "text":"Close"}}]}]},
+            {"color":"danger", "text":"Disk full on <@U9>"},
+            {"fallback":"see it", "id":4}
+        ]});
+        let message = parse_message(&raw).unwrap();
+        assert_eq!(message.text, "see <https://x.test/1>", "stays editable");
+        assert!(message.attachments.is_empty(), "the picture is in its card");
+        assert!(message.mentions("U9"));
+        let [post, issue, alert] = &message.cards[..] else {
+            panic!("{:?}", message.cards);
+        };
+        assert_eq!(post.source.as_deref(), Some("X"));
+        assert_eq!(post.text, "*<https://x.test/1|A post>*\n\nBody");
+        assert_eq!(post.footer.as_deref(), Some("Posted today"));
+        assert_eq!(post.attachments.len(), 1);
+        assert_eq!(issue.source.as_deref(), Some("tracker.test"));
+        assert_eq!(issue.color, Some([0x36, 0xa6, 0x4f]));
+        assert_eq!(issue.extras.buttons[0].label, "Close");
+        assert!(issue.link_preview && !alert.link_preview);
+        let service = ChatService::new(Arc::new(DemoGateway::new()));
+        let shown = service.display(&message);
+        assert!(shown.is_plain());
+        let readable = crate::domain::message_text::plain_text(&shown.readable_blocks());
+        assert!(readable.contains("Disk full") && !readable.contains("Issue 7"));
     }
 }

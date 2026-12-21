@@ -2151,7 +2151,7 @@ impl ChatApp {
         else {
             return;
         };
-        if crate::domain::message_text::is_structured(&message.blocks) {
+        if !message.is_plain() {
             return;
         }
         let text = if message.text.is_empty() {
@@ -3161,7 +3161,7 @@ impl ChatApp {
         let service = Arc::clone(&self.service);
         thread::spawn(move || {
             let display = service.display(&message);
-            let mut body = crate::domain::message_text::plain_text(&display.blocks);
+            let mut body = crate::domain::message_text::plain_text(&display.readable_blocks());
             if body.trim().is_empty() {
                 body = match (display.shares.first(), display.attachments.len()) {
                     (Some(share), _) => crate::domain::message_text::plain_text(&share.blocks),
@@ -3208,7 +3208,7 @@ impl ChatApp {
         let body = row
             .message
             .as_ref()
-            .map(|message| crate::domain::message_text::plain_text(&message.blocks))
+            .map(|message| crate::domain::message_text::plain_text(&message.readable_blocks()))
             .filter(|body| !body.trim().is_empty())
             .unwrap_or_else(|| row.preview.clone());
         let open = self.notification_opener(item.conversation_id.clone(), root);
@@ -3937,6 +3937,8 @@ mod tests {
             reactions: vec![],
             attachments: vec![],
             shares: vec![],
+            cards: Vec::new(),
+            extras: Default::default(),
             edited: false,
             huddle: None,
         };

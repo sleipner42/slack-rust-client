@@ -1,4 +1,3 @@
-use crate::domain::message_text::mentions_user;
 use crate::domain::model::{Author, Message};
 
 /// Slack's default desktop rule: direct messages, and mentions of you, @here,
@@ -8,7 +7,7 @@ pub fn should_notify(message: &Message, is_direct: bool, muted: bool, self_user_
         Author::User(id) => id == self_user_id,
         _ => false,
     };
-    !own && !muted && (is_direct || mentions_user(&message.text, self_user_id))
+    !own && !muted && (is_direct || message.mentions(self_user_id))
 }
 
 #[cfg(test)]
@@ -26,6 +25,8 @@ mod tests {
             reactions: vec![],
             attachments: vec![],
             shares: vec![],
+            cards: Vec::new(),
+            extras: Default::default(),
             edited: false,
             huddle: None,
         }

@@ -22,7 +22,7 @@ pub struct TodoPage {
 
 pub fn preview_lines(message: &DisplayMessage) -> (String, String) {
     let text = message
-        .blocks
+        .readable_blocks()
         .iter()
         .map(|block| match block {
             Block::Code(text) => text.clone(),

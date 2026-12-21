@@ -185,7 +185,7 @@ impl Todos {
                                     &selected.task.item.conversation_id,
                                     &selected.task.item.ts,
                                 ),
-                                |ui| copy_text_button(ui, &message.blocks),
+                                |ui| copy_text_button(ui, &message.readable_blocks()),
                             );
                         } else {
                             ui.add_enabled(false, egui::Button::new("Copy text"));
@@ -249,11 +249,16 @@ impl Todos {
                     if let Some(message) = &selected.task.message {
                         selecting = super::rich_text::render_detail_blocks(
                             ui,
-                            &message.blocks,
+                            &message.readable_blocks(),
                             emoji,
                             images,
                         );
-                        for attachment in &message.attachments {
+                        let cards = message.cards.iter().filter(|card| !card.link_preview);
+                        for attachment in message
+                            .attachments
+                            .iter()
+                            .chain(cards.flat_map(|card| &card.attachments))
+                        {
                             ui.add_space(12.0);
                             if let Some(click) =
                                 message_view::attachment_view(ui, attachment, images, false)

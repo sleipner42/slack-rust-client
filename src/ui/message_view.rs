@@ -2,10 +2,10 @@ use chrono::{DateTime, Local, TimeZone};
 use eframe::egui::{self, RichText};
 
 use super::outbox::{Delivery, Outbox};
-use crate::application::chat_service::{DisplayMessage, DisplayShare};
+use crate::application::chat_service::{DisplayCard, DisplayMessage, DisplayShare};
 use crate::application::emoji_catalog::{EmojiCatalog, EmojiGlyph};
-use crate::domain::message_text::{Block, is_structured};
-use crate::domain::model::{Attachment, Reaction, ts_seconds};
+use crate::domain::message_text::Block;
+use crate::domain::model::{Attachment, Extras, Reaction, ts_seconds};
 use crate::ui::images::ImageCache;
 use crate::ui::rich_text::render_blocks;
 use crate::ui::theme;
@@ -336,7 +336,7 @@ fn message_row(
     let confirmed = delivery.is_none_or(|state| matches!(state, Delivery::Confirmed));
     ui.add_space(if compact { 0.0 } else { 8.0 });
     let background = ui.painter().add(egui::Shape::Noop);
-    let mut fade = None;
+    let mut fades = Vec::new();
     let response = egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(0, if compact { 2 } else { 6 }))
         .show(ui, |ui| {
@@ -414,14 +414,16 @@ fn message_row(
                             }
                         }
                         None => {
-                            let (folded_fade, body_selecting) =
-                                folded_blocks(ui, message, context, offscreen, toolbar_hover.folds);
-                            fade = folded_fade;
+                            let (fade, body_selecting) = folded_blocks(
+                                ui,
+                                &message.blocks,
+                                fold_id(toolbar_hover.folds, &message.ts),
+                                context,
+                                offscreen,
+                            );
+                            fades.extend(fade);
                             selecting |= body_selecting;
-                            if confirmed
-                                && has_unsupported(&message.blocks)
-                                && ui.link("Open in Slack").clicked()
-                            {
+                            if confirmed && extras_row(ui, &message.blocks, &message.extras) {
                                 action = Some(MessageAction::OpenInSlack {
                                     conversation_id: None,
                                     ts: message.ts.clone(),
@@ -434,6 +436,22 @@ fn message_row(
                         selecting |= card_selecting;
                         if opened.is_some() {
                             action = opened;
+                        }
+                    }
+                    for (index, card) in message.cards.iter().enumerate() {
+                        let fold = fold_id(toolbar_hover.folds, &message.ts).with(index);
+                        let shown = message_card(ui, card, fold, context, offscreen);
+                        fades.extend(shown.fade);
+                        selecting |= shown.selecting;
+                        match shown.click {
+                            Some(CardClick::File(file_action)) => action = Some(file_action),
+                            Some(CardClick::OpenInSlack) => {
+                                action = Some(MessageAction::OpenInSlack {
+                                    conversation_id: None,
+                                    ts: message.ts.clone(),
+                                });
+                            }
+                            None => {}
                         }
                     }
                     match delivery {
@@ -535,7 +553,7 @@ fn message_row(
         None => ui.rect_contains_pointer(response.rect),
     };
     let highlighted = confirmed && ui.is_enabled() && hovered;
-    if let Some((shape, rect)) = fade {
+    for (shape, rect) in fades {
         let color = if highlighted {
             theme::HOVER
         } else {
@@ -605,8 +623,9 @@ fn message_menu(
         ui.close();
     }
     if ui.button("Copy message text").clicked() {
-        ui.ctx()
-            .copy_text(crate::domain::message_text::plain_text(&message.blocks));
+        ui.ctx().copy_text(crate::domain::message_text::plain_text(
+            &message.readable_blocks(),
+        ));
         ui.close();
     }
     if confirmed {
@@ -753,17 +772,11 @@ fn toolbar_width(message: &DisplayMessage, context: &MessageContext<'_>) -> f32 
 /// Only the author's own messages, once Slack has them, and not while editing.
 fn can_edit(message: &DisplayMessage, context: &MessageContext<'_>) -> bool {
     can_delete(message, context)
-        && !is_structured(&message.blocks)
+        && message.is_plain()
         && context
             .edit
             .as_ref()
             .is_none_or(|edit| edit.ts != message.ts)
-}
-
-fn has_unsupported(blocks: &[Block]) -> bool {
-    blocks
-        .iter()
-        .any(|block| matches!(block, Block::Unsupported(_)))
 }
 
 fn edit_box(
@@ -876,6 +889,123 @@ fn attachment_action(click: AttachmentClick, attachment: &Attachment) -> Message
     }
 }
 
+enum CardClick {
+    File(MessageAction),
+    OpenInSlack,
+}
+
+struct ShownCard {
+    fade: Option<(egui::layers::ShapeIdx, egui::Rect)>,
+    selecting: bool,
+    click: Option<CardClick>,
+}
+
+/// What an app attached to its message, or a link's preview, beside a colored bar.
+fn message_card(
+    ui: &mut egui::Ui,
+    card: &DisplayCard,
+    fold: egui::Id,
+    context: &mut MessageContext<'_>,
+    offscreen: &egui::Ui,
+) -> ShownCard {
+    let mut shown = ShownCard {
+        fade: None,
+        selecting: false,
+        click: None,
+    };
+    ui.add_space(4.0);
+    let frame = egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: 12,
+            right: 0,
+            top: 2,
+            bottom: 2,
+        })
+        .show(ui, |ui| {
+            ui.set_max_width(ui.available_width().min(SHARE_MAX_WIDTH));
+            let mut caption = |ui: &mut egui::Ui, text: &str| {
+                let text = RichText::new(text).small().color(theme::TEXT_MUTED);
+                shown.selecting |=
+                    header_label(ui, text, offscreen).dragged_by(egui::PointerButton::Primary);
+            };
+            if let Some(source) = &card.source {
+                caption(ui, source);
+            }
+            let (fade, selecting) = folded_blocks(ui, &card.blocks, fold, context, offscreen);
+            for attachment in &card.attachments {
+                ui.add_space(4.0);
+                if let Some(click) = attachment_view(ui, attachment, context.images, false) {
+                    shown.click = Some(CardClick::File(attachment_action(click, attachment)));
+                }
+            }
+            if extras_row(ui, &card.blocks, &card.extras) {
+                shown.click = Some(CardClick::OpenInSlack);
+            }
+            if let Some(footer) = &card.footer {
+                caption(ui, footer);
+            }
+            shown.fade = fade;
+            shown.selecting |= selecting;
+        });
+    let rect = frame.response.rect;
+    let color = card.color.map_or(theme::QUOTE_BAR, |[red, green, blue]| {
+        egui::Color32::from_rgb(red, green, blue)
+    });
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(rect.min, egui::vec2(CARD_BAR_WIDTH, rect.height())),
+        2.0,
+        color,
+    );
+    shown
+}
+
+/// An app's buttons, and a note when some content is not shown. Link buttons
+/// open their page; returns whether to open the message in Slack for the rest.
+fn extras_row(ui: &mut egui::Ui, blocks: &[Block], extras: &Extras) -> bool {
+    let mut open = false;
+    if !extras.buttons.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for button in &extras.buttons {
+                match &button.url {
+                    Some(url) => {
+                        if ui.button(&button.label).on_hover_text(url).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                        }
+                    }
+                    None => {
+                        let mut label = egui::text::LayoutJob::default();
+                        let font = egui::TextStyle::Button.resolve(ui.style());
+                        let small = egui::TextStyle::Small.resolve(ui.style());
+                        for (text, font, color) in [
+                            (button.label.as_str(), font, theme::TEXT),
+                            ("  in Slack", small, theme::TEXT_MUTED),
+                        ] {
+                            label.append(text, 0.0, egui::TextFormat::simple(font, color));
+                        }
+                        open |= ui
+                            .button(label)
+                            .on_hover_text("Opens this message in Slack, where the button works")
+                            .clicked();
+                    }
+                }
+            }
+        });
+    }
+    let unsupported = blocks
+        .iter()
+        .any(|block| matches!(block, Block::Unsupported(_)));
+    if extras.partial || unsupported {
+        ui.horizontal_wrapped(|ui| {
+            if extras.partial {
+                let note = RichText::new("Some content isn't shown ·").small();
+                ui.label(note.color(theme::TEXT_MUTED));
+            }
+            open |= ui.link(RichText::new("Open in Slack").small()).clicked();
+        });
+    }
+    open
+}
+
 /// A shared message or pasted message link, quoted as a card like Slack does.
 fn shared_card(
     ui: &mut egui::Ui,
@@ -960,16 +1090,17 @@ fn shared_card(
                     context.images,
                     Some(offscreen),
                 );
-            if has_unsupported(&share.blocks)
-                && let (Some(id), Some(ts)) = (&share.channel_id, &share.ts)
-            {
-                files_top.get_or_insert(ui.cursor().top());
-                if ui.link("Open in Slack").clicked() {
-                    file_action = Some(MessageAction::OpenInSlack {
-                        conversation_id: Some(id.clone()),
-                        ts: ts.clone(),
-                    });
-                }
+            // Controls have clicks of their own, so the card's click ends above them.
+            let extras_top = ui.cursor().top();
+            let open = extras_row(ui, &share.blocks, &share.extras);
+            if ui.cursor().top() > extras_top {
+                files_top = Some(extras_top);
+            }
+            if open && let (Some(id), Some(ts)) = (&share.channel_id, &share.ts) {
+                file_action = Some(MessageAction::OpenInSlack {
+                    conversation_id: Some(id.clone()),
+                    ts: ts.clone(),
+                });
             }
             for attachment in &share.attachments {
                 ui.add_space(4.0);
@@ -1607,12 +1738,11 @@ pub(super) fn video_opening_id(attachment: &Attachment) -> egui::Id {
 /// Returns a placeholder for the fade, painted once the row background is known.
 fn folded_blocks(
     ui: &mut egui::Ui,
-    message: &DisplayMessage,
+    blocks: &[Block],
+    id: egui::Id,
     context: &mut MessageContext<'_>,
     offscreen: &egui::Ui,
-    folds: egui::Id,
 ) -> (Option<(egui::layers::ShapeIdx, egui::Rect)>, bool) {
-    let id = fold_id(folds, &message.ts);
     let expanded = ui.data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
     let top = ui.cursor().min;
     let width = ui.available_width();
@@ -1636,7 +1766,7 @@ fn folded_blocks(
     }
     let selecting = render_blocks(
         &mut body,
-        &message.blocks,
+        blocks,
         context.emoji,
         context.images,
         Some(offscreen),
@@ -1757,6 +1887,7 @@ const SHARE_AVATAR_SIZE: f32 = 32.0;
 const DOCUMENT_WIDTH: f32 = 420.0;
 const DOCUMENT_HEADER_HEIGHT: f32 = 52.0;
 const DOCUMENT_PAGE_HEIGHT: f32 = 220.0;
+const CARD_BAR_WIDTH: f32 = 4.0;
 const SHARE_MAX_WIDTH: f32 = 720.0;
 const GROUP_WINDOW_SECONDS: f64 = 5.0 * 60.0;
 
@@ -2145,6 +2276,7 @@ mod tests {
             style: TextStyle::default(),
         }])];
         message.shares = vec![DisplayShare {
+            extras: Default::default(),
             author: "Mart Bakler".into(),
             avatar_url: None,
             ts: Some(message.ts.clone()),
@@ -2245,6 +2377,7 @@ mod tests {
         };
         for name in ["review.pdf", "notes.docx"] {
             message.shares = vec![DisplayShare {
+                extras: Default::default(),
                 author: "Radu".into(),
                 avatar_url: None,
                 ts: Some("1.5".into()),
@@ -2332,6 +2465,7 @@ mod tests {
         message.attachments.clear();
         message.reactions.clear();
         message.shares = vec![DisplayShare {
+            extras: Default::default(),
             author: "Mart Bakler".into(),
             avatar_url: None,
             ts: Some("1.5".into()),
@@ -2408,6 +2542,142 @@ mod tests {
                 if conversation_id == "C9" && ts == "1.0"),
             "a click opens the thread the original lives in"
         );
+    }
+
+    #[test]
+    fn app_buttons_open_their_page_or_the_message_in_slack() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let service = Arc::new(ChatService::new(Arc::new(DemoGateway::new())));
+        let workspace = service.load_workspace().unwrap();
+        let mut message = service.messages("C1").unwrap().remove(0);
+        message.avatar_url = None;
+        message.attachments.clear();
+        message.reactions.clear();
+        message.shares.clear();
+        message.blocks.clear();
+        message.cards = vec![DisplayCard {
+            link_preview: false,
+            color: Some([1, 2, 3]),
+            source: Some("CI".into()),
+            blocks: vec![Block::Paragraph(vec![Inline::Text {
+                text: "Deploy 482".into(),
+                style: TextStyle::default(),
+            }])],
+            footer: Some("build bot".into()),
+            attachments: Vec::new(),
+            extras: Extras {
+                buttons: [
+                    ("View logs", Some("https://ci.test/482")),
+                    ("Approve", None),
+                ]
+                .map(|(label, url)| crate::domain::model::MessageButton {
+                    label: label.into(),
+                    url: url.map(str::to_owned),
+                })
+                .into(),
+                partial: true,
+            },
+        }];
+        let mut images = ImageCache::new(service, ctx.clone());
+        let drawn = std::cell::RefCell::new(Vec::<(String, egui::Rect)>::new());
+        let bar = std::cell::Cell::new(egui::Rect::NOTHING);
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut action = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(700.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    action = message_list(
+                        ui,
+                        "open_share",
+                        std::slice::from_ref(&message),
+                        &mut MessageContext {
+                            huddles: &Default::default(),
+                            huddle_call: None,
+                            people: &[],
+                            preferred: &[],
+                            emoji: &workspace.emoji,
+                            images: &mut images,
+                            self_user_id: "me",
+                            allow_threads: true,
+                            outbox: &Outbox::default(),
+                            new_after: None,
+                            edit: None,
+                        },
+                    )
+                    .action;
+                },
+            );
+            output.textures_delta.clear();
+            drawn.borrow_mut().clear();
+            for clipped in &output.shapes {
+                match &clipped.shape {
+                    egui::Shape::Text(text) => drawn
+                        .borrow_mut()
+                        .push((text.galley.text().to_owned(), text.visual_bounding_rect())),
+                    egui::Shape::Rect(rect) if rect.fill == egui::Color32::from_rgb(1, 2, 3) => {
+                        bar.set(rect.rect);
+                    }
+                    _ => {}
+                }
+            }
+            let opened = output
+                .platform_output
+                .commands
+                .iter()
+                .find_map(|command| match command {
+                    egui::OutputCommand::OpenUrl(open) => Some(open.url.clone()),
+                    _ => None,
+                });
+            (action, opened)
+        };
+        frame(vec![]);
+        frame(vec![]);
+        let find = |wanted: &str| {
+            let drawn = drawn.borrow();
+            let found = drawn.iter().find(|(text, _)| text.starts_with(wanted));
+            found.unwrap_or_else(|| panic!("{wanted}: {drawn:?}")).1
+        };
+        // Everything sits beside the bar, one under the other.
+        let mut above = f32::NEG_INFINITY;
+        for text in ["CI", "Deploy 482", "View logs", "Some content", "build bot"] {
+            let rect = find(text);
+            assert!(rect.left() > bar.get().right(), "{text}");
+            assert!(bar.get().y_range().contains(rect.center().y), "{text}");
+            assert!(rect.top() >= above, "{text} overlaps");
+            above = rect.bottom();
+        }
+        let mut click = |text: &str| {
+            let at = find(text).center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame(vec![egui::Event::PointerMoved(at)]);
+            frame(vec![button(true)]);
+            frame(vec![button(false)])
+        };
+        let (action, opened) = click("View logs");
+        assert!(action.is_none());
+        assert_eq!(opened.as_deref(), Some("https://ci.test/482"));
+        for text in ["Approve", "Open in Slack"] {
+            let (action, opened) = click(text);
+            assert!(opened.is_none());
+            assert!(
+                matches!(&action, Some(MessageAction::OpenInSlack { conversation_id: None, ts })
+                    if *ts == message.ts),
+                "{text}"
+            );
+        }
     }
 
     #[test]

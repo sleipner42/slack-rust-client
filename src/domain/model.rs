@@ -99,6 +99,36 @@ impl Attachment {
     }
 }
 
+/// A control an app put on its message.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MessageButton {
+    pub label: String,
+    /// The page a link button opens. Anything else only works in Slack itself.
+    pub url: Option<String>,
+}
+
+/// What content has besides text and files.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Extras {
+    pub buttons: Vec<MessageButton>,
+    /// Some of the content is of a kind the app cannot show.
+    pub partial: bool,
+}
+
+/// An app's attachment to a message, or the preview of a link in it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Card {
+    pub link_preview: bool,
+    /// The bar beside it, often a status, as RGB.
+    pub color: Option<[u8; 3]>,
+    /// The site or author it comes from.
+    pub source: Option<String>,
+    pub text: String,
+    pub footer: Option<String>,
+    pub attachments: Vec<Attachment>,
+    pub extras: Extras,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub client_msg_id: Option<String>,
@@ -110,6 +140,8 @@ pub struct Message {
     pub reactions: Vec<Reaction>,
     pub attachments: Vec<Attachment>,
     pub shares: Vec<SharedMessage>,
+    pub cards: Vec<Card>,
+    pub extras: Extras,
     pub edited: bool,
     /// The huddle a "huddle started" message stands for.
     pub huddle: Option<Huddle>,
@@ -211,9 +243,17 @@ pub struct SharedMessage {
     pub footer: Option<String>,
     pub text: String,
     pub attachments: Vec<Attachment>,
+    pub extras: Extras,
 }
 
 impl Message {
+    /// Whether it mentions the user, also in what an app attached to it.
+    pub fn mentions(&self, user_id: &str) -> bool {
+        std::iter::once(&self.text)
+            .chain(self.cards.iter().map(|card| &card.text))
+            .any(|text| crate::domain::message_text::mentions_user(text, user_id))
+    }
+
     pub fn is_thread_reply(&self) -> bool {
         self.thread_ts
             .as_ref()

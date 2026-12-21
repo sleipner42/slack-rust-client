@@ -627,6 +627,8 @@ fn message(ts: String, author: &str, text: &str) -> Message {
         reactions: Vec::new(),
         attachments: Vec::new(),
         shares: Vec::new(),
+        cards: Vec::new(),
+        extras: Default::default(),
         edited: false,
         huddle: None,
     }

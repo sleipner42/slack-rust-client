@@ -108,6 +108,7 @@ impl SlackHttpGateway {
                     .attachments
                     .iter()
                     .chain(message.shares.iter().flat_map(|share| &share.attachments))
+                    .chain(message.cards.iter().flat_map(|card| &card.attachments))
             })
             .filter(|attachment| attachment.preview_url.is_none())
             .filter_map(|attachment| attachment.file_id.clone())
@@ -132,12 +133,13 @@ impl SlackHttpGateway {
             }
         });
         for attachment in messages.iter_mut().flat_map(|message| {
-            message.attachments.iter_mut().chain(
-                message
-                    .shares
-                    .iter_mut()
-                    .flat_map(|share| &mut share.attachments),
-            )
+            let shares = message.shares.iter_mut();
+            let cards = message.cards.iter_mut();
+            message
+                .attachments
+                .iter_mut()
+                .chain(shares.flat_map(|share| &mut share.attachments))
+                .chain(cards.flat_map(|card| &mut card.attachments))
         }) {
             if attachment.preview_url.is_some() {
                 continue;

@@ -58,26 +58,19 @@ pub fn parse_message(item: &Value) -> Option<Message> {
     if HIDDEN_SUBTYPES.contains(&item["subtype"].as_str().unwrap_or("")) {
         return None;
     }
+    let content = super::block_text::message_content(item);
+    let cards = super::block_text::message_cards(item, &content.text);
     Some(Message {
         client_msg_id: item["client_msg_id"].as_str().map(str::to_owned),
         ts,
         author: parse_author(item),
-        text: message_text(item),
+        text: content.text,
         thread_ts: item["thread_ts"].as_str().map(str::to_string),
         reply_count: item["reply_count"].as_u64().unwrap_or(0) as u32,
         reactions: parse_reactions(&item["reactions"]),
         attachments: parse_attachments(&item["files"])
             .into_iter()
-            .chain(
-                item["attachments"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|attachment| {
-                        attachment["image_url"].is_string() || attachment["thumb_url"].is_string()
-                    })
-                    .map(parse_attachment),
-            )
+            .chain(content.attachments)
             .collect(),
         shares: item["attachments"]
             .as_array()
@@ -86,6 +79,8 @@ pub fn parse_message(item: &Value) -> Option<Message> {
             .filter(|attachment| super::block_text::is_shared_message(attachment))
             .map(parse_share)
             .collect(),
+        cards,
+        extras: content.extras,
         edited: item["edited"].is_object(),
         huddle: item["room"]
             .is_object()
@@ -216,6 +211,20 @@ fn parse_share(attachment: &Value) -> SharedMessage {
         })
         .filter(|ts| !ts.is_empty())
         .or_else(|| ts.clone().filter(|_| root));
+    let content = super::block_text::shared_content(attachment);
+    let mut attachments = match parse_attachments(&attachment["files"]) {
+        files if files.is_empty() => attachment["message_blocks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|entry| parse_attachments(&entry["message"]["files"]))
+            .collect(),
+        files => files,
+    };
+    attachments.extend(content.attachments);
+    if attachment["image_url"].is_string() || attachment["thumb_url"].is_string() {
+        attachments.push(parse_attachment(attachment));
+    }
     SharedMessage {
         author,
         avatar_url: attachment["author_icon"].as_str().map(str::to_owned),
@@ -224,16 +233,9 @@ fn parse_share(attachment: &Value) -> SharedMessage {
         in_thread: attachment["is_reply_unfurl"].as_bool() == Some(true) || root,
         thread_ts,
         footer: attachment["footer"].as_str().map(str::to_owned),
-        text: super::block_text::shared_text(attachment),
-        attachments: match parse_attachments(&attachment["files"]) {
-            files if files.is_empty() => attachment["message_blocks"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .flat_map(|entry| parse_attachments(&entry["message"]["files"]))
-                .collect(),
-            files => files,
-        },
+        text: content.text,
+        attachments,
+        extras: content.extras,
     }
 }
 
@@ -636,10 +638,6 @@ fn parse_author(item: &Value) -> Author {
     }
 }
 
-fn message_text(item: &Value) -> String {
-    super::block_text::message_text(item)
-}
-
 fn parse_reactions(raw: &Value) -> Vec<Reaction> {
     raw.as_array()
         .map(|items| {
@@ -814,7 +812,8 @@ mod tests {
             ],
             "attachments": [{"title": "Preview", "image_url": "https://example.com/preview.jpg", "image_width": 800, "image_height": 600}]
         })).unwrap();
-        assert_eq!(message.attachments.len(), 3);
+        assert_eq!(message.attachments.len(), 2);
+        let preview = &message.cards[0].attachments[0];
         assert_eq!(message.attachments[0].file_id.as_deref(), Some("F1"));
         assert_eq!(message.attachments[0].width, Some(1600));
         assert_eq!(message.attachments[0].height, Some(900));
@@ -822,9 +821,10 @@ mod tests {
             message
                 .attachments
                 .iter()
+                .chain([preview])
                 .all(|attachment| attachment.preview_url.is_some())
         );
-        assert_eq!(message.attachments[2].height, Some(600));
+        assert_eq!((preview.width, preview.height), (Some(800), Some(600)));
     }
 
     #[test]
@@ -851,6 +851,7 @@ mod tests {
         assert_eq!(
             message.shares,
             vec![SharedMessage {
+                extras: Default::default(),
                 author: Author::User("U2".into()),
                 avatar_url: Some("https://example.test/mart.png".into()),
                 ts: Some("1.5".into()),

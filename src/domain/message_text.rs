@@ -558,6 +558,9 @@ fn parse_token(token: &str, names: &dyn NameLookup) -> Inline {
             is_self: false,
         };
     }
+    if let Some(date) = target.strip_prefix("!date^") {
+        return parse_date(date, label);
+    }
     if let Some(special) = target.strip_prefix('!') {
         return Inline::Mention {
             label: special_mention(special, label),
@@ -702,6 +705,63 @@ fn editable_label(token: &str, names: &dyn NameLookup) -> Option<EditLabel> {
     .then_some(EditLabel::Plain(url))
 }
 
+/// `<!date^timestamp^format^link|fallback>`, in the reader's own time zone.
+fn parse_date(date: &str, fallback: Option<&str>) -> Inline {
+    let mut parts = date.splitn(3, '^');
+    let time = parts
+        .next()
+        .and_then(|timestamp| timestamp.parse().ok())
+        .and_then(|timestamp| chrono::DateTime::from_timestamp(timestamp, 0))
+        .map(|time| time.with_timezone(&chrono::Local));
+    let label = time
+        .zip(parts.next())
+        .and_then(|(time, format)| format_date(&unescape(format), &time))
+        .or(fallback.map(unescape))
+        .or(time.map(|time| time.format(DATE_AND_TIME).to_string()))
+        .unwrap_or_default();
+    let style = TextStyle::default();
+    match parts.next().filter(|url| url.starts_with("http")) {
+        Some(url) => Inline::Link {
+            label,
+            url: unescape(url),
+            style,
+        },
+        None => Inline::Text { text: label, style },
+    }
+}
+
+/// `None` when the format asks for something unknown. Relative forms such as
+/// "yesterday" become plain dates, which stay right however long they show.
+fn format_date<Zone: chrono::TimeZone>(
+    format: &str,
+    time: &chrono::DateTime<Zone>,
+) -> Option<String>
+where
+    Zone::Offset: std::fmt::Display,
+{
+    let mut text = String::new();
+    let mut rest = format;
+    while let Some((before, after)) = rest.split_once('{') {
+        let (token, after) = after.split_once('}')?;
+        let pattern = match token.trim_end_matches("_pretty") {
+            "date_num" => "%Y-%m-%d",
+            "date_slash" => "%d/%m/%Y",
+            "date" => "%B %-d, %Y",
+            "date_short" => "%b %-d, %Y",
+            "date_long" => "%A, %B %-d, %Y",
+            "time" => "%H:%M",
+            "time_secs" => "%H:%M:%S",
+            "ago" => DATE_AND_TIME,
+            _ => return None,
+        };
+        text.push_str(before);
+        text.push_str(&time.format(pattern).to_string());
+        rest = after;
+    }
+    text.push_str(rest);
+    Some(text)
+}
+
 fn special_mention(special: &str, label: Option<&str>) -> String {
     if let Some(label) = label {
         return label.to_string();
@@ -718,6 +778,7 @@ fn unescape(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
+const DATE_AND_TIME: &str = "%b %-d, %Y at %H:%M";
 /// Supplementary Private Use Area: never sent in real messages.
 const PLACEHOLDER_BASE: u32 = 0xF0000;
 /// Private-use characters framing content that Slack's markup cannot express.
@@ -765,6 +826,27 @@ mod tests {
             text: value.to_string(),
             style,
         }
+    }
+
+    #[test]
+    fn dates_follow_their_format_and_fall_back_when_it_is_unknown() {
+        let time = chrono::DateTime::from_timestamp(1_797_843_949, 0).unwrap();
+        assert_eq!(
+            format_date("Due {date_short_pretty} at {time}.", &time).as_deref(),
+            Some("Due Dec 21, 2026 at 09:05.")
+        );
+        assert_eq!(format_date("{fortnight}", &time), None);
+        let parse = |raw: &str| parse_message_text(raw, &Names);
+        assert_eq!(
+            parse("<!date^1797843949^{fortnight}|soon>"),
+            [Block::Paragraph(vec![text("soon")])]
+        );
+        assert!(matches!(
+            &parse("<!date^1797843949^{date}^https://x.io|soon>")[..],
+            [Block::Paragraph(line)]
+                if matches!(&line[..], [Inline::Link { url, label, .. }]
+                    if url == "https://x.io" && label.contains("2026"))
+        ));
     }
 
     #[test]

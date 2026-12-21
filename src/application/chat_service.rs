@@ -7,8 +7,8 @@ use crate::application::emoji_catalog::EmojiCatalog;
 use crate::domain::gateway::SlackGateway;
 use crate::domain::message_text::{Block, EditableText, NameLookup, parse_message_text};
 use crate::domain::model::{
-    Attachment, Author, ChimeJoin, Conversation, ConversationKind, Message, Reaction, ReadState,
-    SharedMessage, SidebarSection, SlackError, UserProfile,
+    Attachment, Author, Card, ChimeJoin, Conversation, ConversationKind, Extras, Message, Reaction,
+    ReadState, SharedMessage, SidebarSection, SlackError, UserProfile,
 };
 use crate::domain::sidebar::{SidebarGroup, SidebarInput, build_sidebar};
 
@@ -32,6 +32,10 @@ pub struct DisplayMessage {
     pub attachments: Vec<Attachment>,
     #[serde(default)]
     pub shares: Vec<DisplayShare>,
+    #[serde(default)]
+    pub cards: Vec<DisplayCard>,
+    #[serde(default)]
+    pub extras: Extras,
     /// Slack markup of the body, kept so the author can edit it.
     #[serde(default)]
     pub text: String,
@@ -58,9 +62,40 @@ pub struct DisplayShare {
     pub channel_name: Option<String>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub extras: Extras,
+}
+
+/// See [`Card`].
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DisplayCard {
+    pub link_preview: bool,
+    pub color: Option<[u8; 3]>,
+    pub source: Option<String>,
+    pub blocks: Vec<Block>,
+    pub footer: Option<String>,
+    pub attachments: Vec<Attachment>,
+    pub extras: Extras,
 }
 
 impl DisplayMessage {
+    /// Everything the author wrote, including what an app put in attachments
+    /// but not previews of links.
+    pub fn readable_blocks(&self) -> Vec<Block> {
+        let cards = self.cards.iter().filter(|card| !card.link_preview);
+        self.blocks
+            .iter()
+            .chain(cards.flat_map(|card| &card.blocks))
+            .cloned()
+            .collect()
+    }
+
+    /// Whether saving it as text would keep all of it.
+    pub fn is_plain(&self) -> bool {
+        !crate::domain::message_text::is_structured(&self.blocks)
+            && self.extras == Extras::default()
+    }
+
     fn update_layout_key(&mut self) {
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -687,6 +722,8 @@ impl ChatService {
         let author_key = lock(&self.self_user_id).clone();
         let profile = lock(&self.profiles).get(&author_key).cloned();
         DisplayMessage {
+            cards: Vec::new(),
+            extras: Extras::default(),
             client_msg_id: Some(id.into()),
             layout_key: 0,
             ts: format!("{:.6}", now_seconds()),
@@ -974,6 +1011,9 @@ fn referenced_users(messages: &[Message]) -> Vec<String> {
             users.0.borrow_mut().insert(id.clone());
         }
         parse_message_text(&message.text, &users);
+        for card in &message.cards {
+            parse_message_text(&card.text, &users);
+        }
         for reaction in &message.reactions {
             users
                 .0
@@ -1051,6 +1091,12 @@ fn display_message(
             .iter()
             .map(|share| display_share(share, names, profiles))
             .collect(),
+        cards: message
+            .cards
+            .iter()
+            .map(|card| display_card(card, names))
+            .collect(),
+        extras: message.extras.clone(),
         text: message.text.clone(),
         edited: message.edited,
         huddle: message.huddle.clone(),
@@ -1115,6 +1161,24 @@ fn display_share(
             .filter(|(id, _)| !id.starts_with('D'))
             .map(|(_, name)| name),
         attachments: share.attachments.clone(),
+        extras: share.extras.clone(),
+    }
+}
+
+fn display_card(card: &Card, names: &dyn NameLookup) -> DisplayCard {
+    let plain = |raw: &Option<String>| {
+        raw.as_deref()
+            .map(|raw| plain_markup(raw, names))
+            .filter(|text| !text.is_empty())
+    };
+    DisplayCard {
+        link_preview: card.link_preview,
+        color: card.color,
+        source: plain(&card.source),
+        blocks: parse_message_text(&card.text, names),
+        footer: plain(&card.footer),
+        attachments: card.attachments.clone(),
+        extras: card.extras.clone(),
     }
 }
 
@@ -1180,6 +1244,7 @@ mod tests {
         let service = ChatService::new(Arc::new(DemoGateway::new()));
         service.load_workspace().unwrap();
         let share = |channel: &str| SharedMessage {
+            extras: Default::default(),
             author: Author::Named("Someone".into()),
             avatar_url: None,
             ts: Some("1.0".into()),
@@ -1191,6 +1256,8 @@ mod tests {
             attachments: Vec::new(),
         };
         let message = Message {
+            cards: vec![],
+            extras: Default::default(),
             client_msg_id: None,
             ts: "2.0".into(),
             author: Author::User("U1".into()),
